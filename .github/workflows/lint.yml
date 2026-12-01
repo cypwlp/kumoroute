@@ -1,0 +1,55 @@
+name: lint
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "site/**"
+      - "docs/**"
+      - "**.md"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: rustfmt + clippy
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: tauri
+
+      # The committed .cargo/config.toml pins the rsproxy mirror; CI resolves
+      # crates.io directly (same reason smoke.yml removes it before building).
+      - name: Use upstream crates.io in CI
+        run: rm -f tauri/.cargo/config.toml
+
+      - name: Install Linux deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      # Baseline phase: both checks are advisory so they cannot turn the main CI
+      # red while the existing findings are still being triaged. Read the log of
+      # this job for the current list, then drop `continue-on-error` to enforce.
+      - name: cargo fmt --check
+        continue-on-error: true
+        run: cargo fmt --manifest-path tauri/Cargo.toml --all -- --check
+
+      - name: cargo clippy
+        continue-on-error: true
+        run: cargo clippy --manifest-path tauri/Cargo.toml --all-targets
