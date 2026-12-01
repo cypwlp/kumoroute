@@ -59,9 +59,9 @@ tauri/                  正式客戶端（Rust / Tauri 2）
   src/                  後端：核心管理、訂閱、系統代理、托盤、commands
   tauri.conf.json       frontendDist 指向 ../client/ui
   .cargo/config.toml    crates 鏡像＋target 目錄
-client/                 共用 UI＋Python 後備版
+client/                 共用 UI＋Python 參考實作（不隨發佈出貨）
   ui/                   HTML/CSS/JS（pywebview / Tauri / DEMO 三模式）
-  app.py                Python 後備後端
+  app.py                Python 參考後端（僅開發期與契約測試用）
   core/                 mihomo.exe＋geodata（不提交）與 GPL-3.0 授權文本
   tools/                fetch_core / make_icon
 site/                   下載站（GitHub Pages；截圖原檔在 packaging/screenshots）
@@ -84,7 +84,11 @@ tauri build
 - **macOS**：`tauri build --target universal-apple-darwin` 產出通用 dmg（未簽名，首次需右鍵開啟）。
 - 核心與 geodata：`python client/tools/fetch_core.py`（依當前平台下載對應 mihomo）。
 
-## 本機開發（Python 後備）
+## 本機開發（Python 參考後端）
+
+> `client/` 是**參考實作**，不隨 release 出貨、也不再新增功能；新功能一律只進 `tauri/`。
+> 它保留的原因是讓 `tests/test_backend_contract.py` 能同時驗兩邊的後端契約，並在沒有
+> Tauri 建置環境時快速看 UI。決策與退役條件見 [`docs/python-reference-client.md`](docs/python-reference-client.md)。
 
 ```powershell
 cd client
