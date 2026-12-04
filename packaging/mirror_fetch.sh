@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs on the Tencent VM (uploaded by packaging/sync_mirror.sh). Downloads release assets through a China-friendly
-# GitHub proxy but verifies every byte against GitHub's own SHA256SUMS.txt.
+# Runs on the Tencent VM (uploaded by packaging/sync_mirror.sh).
+# Downloads the release assets through a China-friendly GitHub proxy and verifies
+# every byte against the checksums that sync_mirror.sh pushed over SSH.
 set -uo pipefail
 DIR=/tmp/kumoroute-assets
 STATUS=/tmp/mirror-status.txt
@@ -14,10 +15,10 @@ NAMES=(
   KumoRoute-macos-universal.dmg
 )
 mkdir -p "$DIR"
+rm -f "$DIR"/*.part
 echo START > "$STATUS"
 
-# Prefer the checksum file pushed over SSH by sync_mirror.sh (trusted hop);
-# fall back to fetching it here when running unattended from cron.
+# Prefer the checksum file pushed over SSH; fetch it here when running from cron.
 if [ -s /tmp/kumoroute-sums.txt ]; then
   cp /tmp/kumoroute-sums.txt "$DIR/github-sums.txt"
   echo "sums: pushed over ssh"
@@ -27,17 +28,44 @@ else
   echo "sums: fetched on vm"
 fi
 
+expected() {
+  local name="$1"
+  awk -v n="$name" '$2 == n { print $1 }' "$DIR/github-sums.txt" | head -1
+}
+
 for name in "${NAMES[@]}"; do
-  for attempt in 1 2 3; do
-    curl -fsSL -C - --retry 3 --connect-timeout 15 --max-time 900 \
-      "${PROXY}${BASE}/${name}" -o "$DIR/$name" && break
+  want=$(expected "$name")
+  if [ -z "$want" ]; then
+    echo "$name missing-from-sums" >> "$STATUS"
+    echo FAIL_SUMS > "$STATUS"
+    exit 1
+  fi
+  rm -f "$DIR/$name"
+  ok=0
+  for attempt in 1 2 3 4; do
+    # Cache-bust: the proxy in front of GitHub serves stale objects, which would
+    # otherwise fail (or silently pass with old content).
+    curl -fsSL --retry 2 --connect-timeout 15 --max-time 1800 \
+      "${PROXY}${BASE}/${name}?ts=$(date +%s%N)-${attempt}" -o "$DIR/$name.part" || continue
+    got=$(sha256sum "$DIR/$name.part" | awk '{print $1}')
+    if [ "$got" = "$want" ]; then
+      mv "$DIR/$name.part" "$DIR/$name"
+      ok=1
+      break
+    fi
+    rm -f "$DIR/$name.part"
   done
-  echo "$name $(stat -c%s "$DIR/$name" 2>/dev/null || echo 0)" >> "$STATUS"
+  echo "$name $(stat -c%s "$DIR/$name" 2>/dev/null || echo 0) verified=$ok" >> "$STATUS"
+  if [ "$ok" != "1" ]; then
+    echo FAIL_VERIFY > "$STATUS"
+    exit 1
+  fi
 done
 
 cd "$DIR" || exit 1
 if ! sha256sum -c github-sums.txt --ignore-missing; then
-  echo FAIL_VERIFY > "$STATUS"; exit 1
+  echo FAIL_VERIFY > "$STATUS"
+  exit 1
 fi
 
 curl -fsSL --retry 5 --connect-timeout 15 \
@@ -70,6 +98,7 @@ print("tag:", tag, "assets:", len(assets))
 PY
 
 sudo mkdir -p /var/www/kumoroute/downloads
+sudo rm -f /var/www/kumoroute/downloads/KumoRoute-*
 sudo cp -f "$DIR"/KumoRoute-* "$DIR"/SHA256SUMS.txt "$DIR"/release.json /var/www/kumoroute/downloads/
 sudo chmod 644 /var/www/kumoroute/downloads/*
 echo DONE > "$STATUS"

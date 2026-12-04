@@ -653,7 +653,7 @@ mod tests {
             }
             #[cfg(not(windows))]
             {
-                Vec::new()
+                Vec::<Option<String>>::new()
             }
         } {
             let _ = connection;

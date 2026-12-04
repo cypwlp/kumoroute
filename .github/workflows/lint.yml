@@ -52,6 +52,10 @@ jobs:
           echo '#!/bin/sh' > client/core/mihomo
           echo 'exit 0' >> client/core/mihomo
           chmod +x client/core/mihomo
+          # tauri.linux.conf.json bundles these two as well.
+          for name in geoip.metadb geosite.dat; do
+            echo placeholder > "client/core/$name"
+          done
 
       # Baseline phase: both checks are advisory so they cannot turn the main CI
       # red while the existing findings are still being triaged. Read the log of
@@ -91,6 +95,10 @@ jobs:
           echo '#!/bin/sh' > client/core/mihomo
           echo 'exit 0' >> client/core/mihomo
           chmod +x client/core/mihomo
+          # tauri.linux.conf.json bundles these two as well.
+          for name in geoip.metadb geosite.dat; do
+            echo placeholder > "client/core/$name"
+          done
 
       - name: cargo test
         run: cargo test --manifest-path tauri/Cargo.toml
