@@ -26,6 +26,7 @@ class BackendContractTests(unittest.TestCase):
             "start_update_download", "update_download_status", "cancel_update_download",
             "get_update_state", "rollback_update", "set_subscription_auto_update",
             "subscription_auto_update", "export_backup", "import_backup",
+            "claude_code_status", "claude_code_apply", "claude_code_clear",
         ]:
             self.assertRegex(py, rf"def {re.escape(method)}\(")
             self.assertRegex(rs, rf"pub fn {re.escape(method)}\(")
@@ -36,6 +37,7 @@ class BackendContractTests(unittest.TestCase):
             "start_update_download", "update_download_status", "cancel_update_download",
             "get_update_state", "rollback_update", "set_subscription_auto_update",
             "subscription_auto_update", "export_backup", "import_backup",
+            "claude_code_status", "claude_code_apply", "claude_code_clear",
         ]:
             self.assertIn(f"{method}:", js)
 

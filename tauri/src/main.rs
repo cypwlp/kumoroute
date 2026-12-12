@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod claude_code;
 mod commands;
 mod core;
 mod proxy;
@@ -92,6 +93,9 @@ fn main() {
         .manage(Mutex::new(app_state))
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
+            commands::claude_code_status,
+            commands::claude_code_apply,
+            commands::claude_code_clear,
             commands::start_core,
             commands::stop_core,
             commands::set_mode,

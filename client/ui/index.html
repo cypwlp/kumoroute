@@ -14,7 +14,7 @@
       <img src="icon.png" alt="KumoRoute" class="brand-icon">
       <div>
         <div class="brand-name">KumoRoute</div>
-        <div class="brand-ver" id="app-version">v0.8.11</div>
+        <div class="brand-ver" id="app-version">v0.8.12</div>
       </div>
     </div>
 
@@ -413,6 +413,44 @@
           <button class="btn primary" id="btn-save-ports">保存並重啟核心</button>
           <button class="btn ghost" id="btn-open-data">開啟資料資料夾</button>
         </div>
+      </div>
+
+      <div class="card" id="card-claude-code">
+        <div class="card-title">Claude Code</div>
+        <p class="hint">把模型、Max output 與子代理模型寫進 <code>~/.claude/settings.json</code>；套用前會先備份，金鑰與登入狀態不會被改動。</p>
+        <div class="settings-grid">
+          <label class="field">
+            <span>模型</span>
+            <input id="in-cc-model" list="cc-model-hints" placeholder="claude-sonnet-4-5" autocomplete="off" data-no-i18n>
+            <datalist id="cc-model-hints"></datalist>
+          </label>
+          <label class="field">
+            <span>Max output（tokens）</span>
+            <input id="in-cc-max" type="number" min="256" step="512" placeholder="64000">
+          </label>
+          <label class="field">
+            <span>子代理模型</span>
+            <select id="select-cc-subagent" class="settings-select">
+              <option value="main">跟隨主模型</option>
+              <option value="custom">自訂</option>
+            </select>
+          </label>
+          <label class="field hidden" id="field-cc-subagent">
+            <span>自訂子代理模型</span>
+            <input id="in-cc-subagent" placeholder="claude-haiku-4-5" autocomplete="off" data-no-i18n>
+          </label>
+          <label class="field">
+            <span>Base URL（選填）</span>
+            <input id="in-cc-base" placeholder="https://gateway.example/anthropic" autocomplete="off" data-no-i18n>
+          </label>
+        </div>
+        <label class="check privacy-check"><input type="checkbox" id="sw-cc-proxy" checked> 讓 Claude Code 走 KumoRoute 混合埠</label>
+        <div class="row-actions">
+          <button class="btn primary" id="btn-cc-apply">套用到 Claude Code</button>
+          <button class="btn ghost" id="btn-cc-clear">移除 KumoRoute 設定</button>
+        </div>
+        <div class="about-row"><span class="muted">設定檔</span><span id="cc-path" class="mono" data-no-i18n>—</span></div>
+        <div class="about-row"><span class="muted">目前套用</span><span id="cc-current" class="mono" data-no-i18n>—</span></div>
       </div>
 
       <div class="card">

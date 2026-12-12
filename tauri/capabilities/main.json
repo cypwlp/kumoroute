@@ -12,6 +12,9 @@
   ],
   "permissions": [
     "allow-get-state",
+    "allow-claude-code-status",
+    "allow-claude-code-apply",
+    "allow-claude-code-clear",
     "allow-start-core",
     "allow-stop-core",
     "allow-set-mode",

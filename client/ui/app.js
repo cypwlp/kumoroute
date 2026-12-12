@@ -758,6 +758,9 @@ const TAURI_SIG = {
   vpn_set_auto_proxy: ["enabled"],
   vpn_forget_credentials: ["name"],
   vpn_set_restore_proxy: ["enabled"],
+  claude_code_status: [],
+  claude_code_apply: ["model", "maxOutput", "subagent", "baseUrl", "useProxy"],
+  claude_code_clear: [],
   set_network_mode: ["mode"],
   network_diagnostics: [],
   network_repair: ["action"],
@@ -800,7 +803,7 @@ const demoCfg = {
   mixed_port: 7890,
   controller_port: 9090,
   core_version: "v1.19.33",
-  app_version: "0.8.11",
+  app_version: "0.8.12",
   data_dir: "C:\\Users\\…\\AppData\\Roaming\\KumoRoute",
   test_url: "https://cp.cloudflare.com/generate_204",
   profiles: [
@@ -2843,6 +2846,114 @@ async function disableVpnsForProxy() {
 
 /* ---------- page nav ---------- */
 
+let ccHints = [];
+
+function ccHintFor(model) {
+  const wanted = String(model || "").trim().toLowerCase();
+  return ccHints.find((hint) => String(hint.model || "").toLowerCase() === wanted) || null;
+}
+
+async function loadClaudeCode() {
+  if (!$("#cc-path")) return;
+  let res = null;
+  try {
+    res = demo ? null : await api("claude_code_status");
+  } catch (error) {
+    console.error(error);
+  }
+  if (!res || res.ok === false) {
+    $("#cc-path").textContent = demo ? "（DEMO 模式）" : "讀取失敗";
+    $("#cc-current").textContent = "—";
+    return;
+  }
+
+  ccHints = Array.isArray(res.model_hints) ? res.model_hints : [];
+  const list = $("#cc-model-hints");
+  if (list) {
+    list.innerHTML = ccHints
+      .map((hint) => `<option value="${String(hint.model).replace(/"/g, "&quot;")}">${hint.max_output}</option>`)
+      .join("");
+  }
+
+  $("#cc-path").textContent = res.path || "—";
+  $("#in-cc-model").value = res.model || "";
+  $("#in-cc-max").value = res.max_output || "";
+  $("#in-cc-base").value = res.base_url || "";
+
+  const subagent = res.subagent || "";
+  const followMain = !subagent || subagent === res.model;
+  $("#select-cc-subagent").value = followMain ? "main" : "custom";
+  $("#in-cc-subagent").value = followMain ? "" : subagent;
+  $("#field-cc-subagent").classList.toggle("hidden", followMain);
+  $("#sw-cc-proxy").checked = Boolean(res.http_proxy || res.https_proxy);
+
+  $("#cc-current").textContent = res.model
+    ? `${res.model} · ${res.max_output || "?"} tokens${res.http_proxy ? " · " + res.http_proxy : ""}`
+    : "未套用";
+}
+
+async function applyClaudeCode() {
+  const model = $("#in-cc-model").value.trim();
+  if (!model) {
+    toast("請先輸入模型", "error");
+    return;
+  }
+  const maxOutput = Number($("#in-cc-max").value) || null;
+  const subagent =
+    $("#select-cc-subagent").value === "custom" ? $("#in-cc-subagent").value.trim() : null;
+
+  const btn = $("#btn-cc-apply");
+  btn.disabled = true;
+  try {
+    const res = await api(
+      "claude_code_apply",
+      model,
+      maxOutput,
+      subagent,
+      $("#in-cc-base").value.trim() || null,
+      $("#sw-cc-proxy").checked,
+    );
+    if (res && res.ok === false) toast(res.error || "套用失敗", "error");
+    else {
+      toast("已套用到 Claude Code", "ok");
+      await loadClaudeCode();
+    }
+  } catch (error) {
+    toast(String(error), "error");
+  }
+  btn.disabled = false;
+}
+
+async function clearClaudeCode() {
+  if (!window.confirm("要移除 KumoRoute 寫入 Claude Code 的設定嗎？")) return;
+  const btn = $("#btn-cc-clear");
+  btn.disabled = true;
+  try {
+    const res = await api("claude_code_clear");
+    if (res && res.ok === false) toast(res.error || "移除失敗", "error");
+    else {
+      toast("已移除 KumoRoute 設定", "ok");
+      await loadClaudeCode();
+    }
+  } catch (error) {
+    toast(String(error), "error");
+  }
+  btn.disabled = false;
+}
+
+function bindClaudeCode() {
+  if (!$("#btn-cc-apply")) return;
+  $("#btn-cc-apply").addEventListener("click", () => void applyClaudeCode());
+  $("#btn-cc-clear").addEventListener("click", () => void clearClaudeCode());
+  $("#select-cc-subagent").addEventListener("change", (event) => {
+    $("#field-cc-subagent").classList.toggle("hidden", event.target.value !== "custom");
+  });
+  $("#in-cc-model").addEventListener("change", () => {
+    const hint = ccHintFor($("#in-cc-model").value);
+    if (hint) $("#in-cc-max").value = hint.max_output;
+  });
+}
+
 function switchPage(name) {
   page = name;
   $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.page === name));
@@ -2855,7 +2966,10 @@ function switchPage(name) {
     stopVpnPolling();
   }
   if (name === "logs") refreshLogs();
-  if (name === "settings") renderAll();
+  if (name === "settings") {
+    renderAll();
+    void loadClaudeCode();
+  }
   if (name === "stats") {
     if (state && state.running) refreshGroups();
     renderStatsPage();
@@ -2865,6 +2979,7 @@ function switchPage(name) {
 }
 
 function bindNav() {
+  bindClaudeCode();
   $$(".nav-item").forEach((b) => b.addEventListener("click", () => switchPage(b.dataset.page)));
 }
 

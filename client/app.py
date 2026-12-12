@@ -30,7 +30,7 @@ import yaml
 
 APP_NAME = "KumoRoute"
 LEGACY_APP_NAME = "MyClash"
-APP_VERSION = "0.8.11"
+APP_VERSION = "0.8.12"
 CREATE_NO_WINDOW = 0x08000000
 SUB_UA = f"KumoRoute/{APP_VERSION}"
 TEST_URL = "https://cp.cloudflare.com/generate_204"
@@ -1245,6 +1245,24 @@ def _group_network_issues(lines: list[str]) -> list[dict]:
         if "timeout" in low or "deadline exceeded" in low:
             buckets["timeout"]["count"] += 1
     return [item for item in buckets.values() if item["count"] > 0]
+
+
+def _load_claude_code():
+    """Import claude_code.py from this directory, even when app.py is frozen."""
+    try:
+        import claude_code
+        return claude_code
+    except ModuleNotFoundError:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "claude_code", Path(__file__).resolve().parent / "claude_code.py"
+        )
+        if not spec or not spec.loader:
+            raise
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
 
 
 class Api:
@@ -3068,6 +3086,22 @@ def main() -> None:
         app_log("exit")
 
 
+    # ---------- Claude Code ----------
+    def claude_code_status(self) -> dict:
+        return _load_claude_code().status()
+
+    def claude_code_apply(self, model: str, maxOutput=None, subagent=None,
+                          baseUrl=None, useProxy=True) -> dict:
+        proxy = None
+        if useProxy:
+            proxy = f"http://127.0.0.1:{self._store.data.mixed_port}"
+        tokens = int(maxOutput) if maxOutput not in (None, "") else None
+        return _load_claude_code().apply(model, tokens, subagent, baseUrl, proxy)
+
+    def claude_code_clear(self) -> dict:
+        return _load_claude_code().clear()
+
+
 if __name__ == "__main__":
     try:
         main()
@@ -3078,3 +3112,4 @@ if __name__ == "__main__":
         app_log("FATAL\n" + tb)
         message_box("KumoRoute 啟動失敗：\n" + tb[-800:])
         sys.exit(1)
+

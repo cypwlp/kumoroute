@@ -3116,11 +3116,11 @@ mod update_tests {
     fn release() -> Value {
         json!({
             "assets": [
-                {"name": "KumoRoute-win-x64-setup.exe", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.11/KumoRoute-win-x64-setup.exe", "size": 23000000},
-                {"name": "KumoRoute-win-x64.zip", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.11/KumoRoute-win-x64.zip", "size": 30000000},
-                {"name": "KumoRoute-macos-universal.dmg", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.11/KumoRoute-macos-universal.dmg", "size": 54000000},
-                {"name": "KumoRoute-linux-x86_64.AppImage", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.11/KumoRoute-linux-x86_64.AppImage", "size": 108000000},
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.11/SHA256SUMS.txt", "size": 600}
+                {"name": "KumoRoute-win-x64-setup.exe", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-win-x64-setup.exe", "size": 23000000},
+                {"name": "KumoRoute-win-x64.zip", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-win-x64.zip", "size": 30000000},
+                {"name": "KumoRoute-macos-universal.dmg", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-macos-universal.dmg", "size": 54000000},
+                {"name": "KumoRoute-linux-x86_64.AppImage", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-linux-x86_64.AppImage", "size": 108000000},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/SHA256SUMS.txt", "size": 600}
             ]
         })
     }
@@ -3157,7 +3157,7 @@ mod update_tests {
         let digest = "a".repeat(64);
         let sums = format!("{digest}  KumoRoute-win-x64-setup.exe\n");
         assert_eq!(parse_sha256sums(&sums, "KumoRoute-win-x64-setup.exe"), Some(digest));
-        assert!(safe_update_url("https://github.com/cypwlp/kumoroute/releases/download/v0.8.11/file.exe"));
+        assert!(safe_update_url("https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/file.exe"));
         assert!(safe_update_url("http://129.204.149.106/downloads/KumoRoute-win-x64-setup.exe"));
         assert!(!safe_update_url("https://evil.example/file.exe"));
         assert!(!safe_update_url("http://github.com/file.exe"));
@@ -3176,5 +3176,48 @@ mod update_tests {
         assert!(!data.force_disable_ipv6);
         assert!(!data.vpn_proxy_pending);
         assert_eq!(data.network_mode, "coexist");
+    }
+}
+
+#[tauri::command]
+pub fn claude_code_status() -> Value {
+    crate::claude_code::status()
+}
+
+#[tauri::command]
+pub fn claude_code_apply(
+    state: State<'_, Shared>,
+    model: String,
+    max_output: Option<u32>,
+    subagent: Option<String>,
+    base_url: Option<String>,
+    use_proxy: Option<bool>,
+) -> Value {
+    // Use the configured mixed port; only point Claude Code at KumoRoute when the
+    // caller asked for it, otherwise unrelated proxies are left alone.
+    let proxy_url = if use_proxy.unwrap_or(true) {
+        let port = state.lock().unwrap().store.data.mixed_port;
+        Some(format!("http://127.0.0.1:{port}"))
+    } else {
+        None
+    };
+
+    match crate::claude_code::apply(
+        &model,
+        max_output,
+        subagent.as_deref(),
+        base_url.as_deref(),
+        proxy_url.as_deref(),
+    ) {
+        Ok(payload) => payload,
+        Err(error) => err(error),
+    }
+}
+
+#[tauri::command]
+pub fn claude_code_clear() -> Value {
+    match crate::claude_code::clear() {
+        Ok(payload) => payload,
+        Err(error) => err(error),
     }
 }
