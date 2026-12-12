@@ -195,6 +195,24 @@
           "markdownDescription": "Enables the check_update command without any pre-configured scope."
         },
         {
+          "description": "Enables the claude_code_apply command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-claude-code-apply",
+          "markdownDescription": "Enables the claude_code_apply command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the claude_code_clear command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-claude-code-clear",
+          "markdownDescription": "Enables the claude_code_clear command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the claude_code_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-claude-code-status",
+          "markdownDescription": "Enables the claude_code_status command without any pre-configured scope."
+        },
+        {
           "description": "Enables the delete_profile command without any pre-configured scope.",
           "type": "string",
           "const": "allow-delete-profile",
@@ -517,6 +535,24 @@
           "type": "string",
           "const": "deny-check-update",
           "markdownDescription": "Denies the check_update command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the claude_code_apply command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-claude-code-apply",
+          "markdownDescription": "Denies the claude_code_apply command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the claude_code_clear command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-claude-code-clear",
+          "markdownDescription": "Denies the claude_code_clear command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the claude_code_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-claude-code-status",
+          "markdownDescription": "Denies the claude_code_status command without any pre-configured scope."
         },
         {
           "description": "Denies the delete_profile command without any pre-configured scope.",

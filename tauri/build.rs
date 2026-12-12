@@ -1,4 +1,7 @@
 const COMMANDS: &[&str] = &[
+    "claude_code_status",
+    "claude_code_apply",
+    "claude_code_clear",
     "get_state",
     "start_core",
     "stop_core",
