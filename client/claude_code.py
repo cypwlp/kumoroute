@@ -90,9 +90,12 @@ def merge(root: dict, model: str, max_output: int | None, subagent: str | None,
     _set_env(data, "ANTHROPIC_MODEL", model)
     _set_env(data, "CLAUDE_CODE_MAX_OUTPUT_TOKENS", str(max_output) if max_output else None)
     _set_env(data, "CLAUDE_CODE_SUBAGENT_MODEL", (subagent or "").strip() or model)
-    _set_env(data, "ANTHROPIC_BASE_URL", (base_url or "").strip() or None)
-    _set_env(data, "HTTP_PROXY", (proxy_url or "").strip() or None)
-    _set_env(data, "HTTPS_PROXY", (proxy_url or "").strip() or None)
+    # None 表示「保持原樣」，空字串才是明確移除（避免套用模型時誤刪 gateway）。
+    if base_url is not None:
+        _set_env(data, "ANTHROPIC_BASE_URL", base_url.strip() or None)
+    if proxy_url is not None:
+        _set_env(data, "HTTP_PROXY", proxy_url.strip() or None)
+        _set_env(data, "HTTPS_PROXY", proxy_url.strip() or None)
     return data
 
 

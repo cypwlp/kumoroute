@@ -138,18 +138,22 @@ pub fn merge_settings(
         Some(subagent.unwrap_or(model)),
     );
 
-    set_env(
-        &mut root,
-        "ANTHROPIC_BASE_URL",
-        base_url.map(str::trim).filter(|value| !value.is_empty()),
-    );
+    // None means "leave whatever is there" — applying a model must not silently
+    // delete the user's gateway. Some("") is the explicit removal.
+    if let Some(value) = base_url {
+        let trimmed = value.trim();
+        set_env(
+            &mut root,
+            "ANTHROPIC_BASE_URL",
+            Some(trimmed).filter(|text| !text.is_empty()),
+        );
+    }
 
-    if let Some(proxy) = proxy_url.map(str::trim).filter(|value| !value.is_empty()) {
-        set_env(&mut root, "HTTP_PROXY", Some(proxy));
-        set_env(&mut root, "HTTPS_PROXY", Some(proxy));
-    } else {
-        set_env(&mut root, "HTTP_PROXY", None);
-        set_env(&mut root, "HTTPS_PROXY", None);
+    if let Some(value) = proxy_url {
+        let trimmed = value.trim();
+        let proxy = Some(trimmed).filter(|text| !text.is_empty());
+        set_env(&mut root, "HTTP_PROXY", proxy);
+        set_env(&mut root, "HTTPS_PROXY", proxy);
     }
 
     Ok(root)
@@ -320,7 +324,16 @@ mod tests {
 
     #[test]
     fn clearing_proxy_urls_removes_them() {
-        let merged = merge_settings(json!({}), "m", None, None, None, None).unwrap();
-        assert!(merged["env"].get("HTTP_PROXY").is_none());
+        let existing = json!({ "env": { "HTTP_PROXY": "http://old:1", "ANTHROPIC_BASE_URL": "https://gw" } });
+
+        // None leaves the file alone ...
+        let untouched = merge_settings(existing.clone(), "m", None, None, None, None).unwrap();
+        assert_eq!(untouched["env"]["HTTP_PROXY"], "http://old:1");
+        assert_eq!(untouched["env"]["ANTHROPIC_BASE_URL"], "https://gw");
+
+        // ... Some("") removes the keys on purpose.
+        let cleared = merge_settings(existing, "m", None, None, Some(""), Some("")).unwrap();
+        assert!(cleared["env"].get("HTTP_PROXY").is_none());
+        assert!(cleared["env"].get("ANTHROPIC_BASE_URL").is_none());
     }
 }

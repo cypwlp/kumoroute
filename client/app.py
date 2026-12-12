@@ -30,7 +30,7 @@ import yaml
 
 APP_NAME = "KumoRoute"
 LEGACY_APP_NAME = "MyClash"
-APP_VERSION = "0.8.12"
+APP_VERSION = "0.8.13"
 CREATE_NO_WINDOW = 0x08000000
 SUB_UA = f"KumoRoute/{APP_VERSION}"
 TEST_URL = "https://cp.cloudflare.com/generate_204"
@@ -3092,7 +3092,7 @@ def main() -> None:
 
     def claude_code_apply(self, model: str, maxOutput=None, subagent=None,
                           baseUrl=None, useProxy=True) -> dict:
-        proxy = None
+        proxy = ""
         if useProxy:
             proxy = f"http://127.0.0.1:{self._store.data.mixed_port}"
         tokens = int(maxOutput) if maxOutput not in (None, "") else None
