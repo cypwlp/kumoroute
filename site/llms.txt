@@ -7,7 +7,8 @@
 > rollback). MIT licensed client; bundled mihomo core is GPL-3.0.
 
 Key facts:
-- No account, no telemetry, no ads. Settings, subscriptions, logs and stats stay local (%APPDATA%\KumoRoute on Windows).
+- No account, no in-app telemetry, no ads. Settings, subscriptions, logs and in-app stats stay local (%APPDATA%\KumoRoute on Windows).
+- The download website counts aggregate visits, recent online sessions and download clicks using random browser-generated IDs (no cookies, no raw IP storage); Do Not Track / Global Privacy Control stops reporting. The desktop app does not report installs.
 - KumoRoute is a client only: it does not provide or sell proxy nodes or subscriptions.
 - Languages in the app: Traditional Chinese, Simplified Chinese, English.
 - Current version: 0.8.13.
@@ -33,5 +34,5 @@ Key facts:
 - Privacy: https://cypwlp.github.io/kumoroute/en/privacy.html (English), https://cypwlp.github.io/kumoroute/zh-cn/privacy.html (简体中文), https://cypwlp.github.io/kumoroute/privacy.html (繁體中文, governing text)
 - Terms: https://cypwlp.github.io/kumoroute/en/terms.html (English), https://cypwlp.github.io/kumoroute/zh-cn/terms.html (简体中文), https://cypwlp.github.io/kumoroute/terms.html (繁體中文, governing text)
 - Security policy: https://github.com/cypwlp/kumoroute/blob/main/SECURITY.md
-- Feedback (no backend; reports go to public GitHub Issues): https://cypwlp.github.io/kumoroute/feedback.html
+- Feedback (form has no backend; reports go to public GitHub Issues): https://cypwlp.github.io/kumoroute/feedback.html
 - Security vulnerabilities (private): https://github.com/cypwlp/kumoroute/security/advisories/new

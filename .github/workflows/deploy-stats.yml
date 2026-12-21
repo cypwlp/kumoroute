@@ -1,0 +1,83 @@
+name: Deploy stats worker
+
+# Cloudflare Worker + D1 backend for the anonymous counters on the download site.
+# Runs only when the optional Cloudflare secrets exist, so forks keep working.
+#
+# Required repository secrets (token needs Workers Scripts:Edit and D1:Edit):
+#   CLOUDFLARE_API_TOKEN
+#   CLOUDFLARE_ACCOUNT_ID
+# Optional repository variable:
+#   STATS_D1_DATABASE_ID - existing kumoroute-stats D1 database UUID; otherwise
+#                          the workflow looks it up or creates it.
+# After the first successful deploy, set repository variable STATS_API_URL to
+# the printed workers.dev URL so the site workflows inject site/stats-config.js.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "stats-worker/**"
+      - ".github/workflows/deploy-stats.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stats-worker
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check Cloudflare credentials
+        id: creds
+        env:
+          TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$TOKEN" ] && [ -n "$ACCOUNT" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Cloudflare secrets not configured - skipping stats worker deploy"
+          fi
+
+      - uses: actions/setup-node@v7
+        if: steps.creds.outputs.enabled == 'true'
+        with:
+          node-version: "24"
+
+      - name: Test stats worker
+        if: steps.creds.outputs.enabled == 'true'
+        working-directory: stats-worker
+        run: npm test
+
+      - name: Deploy D1 schema and worker
+        if: steps.creds.outputs.enabled == 'true'
+        working-directory: stats-worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          STATS_D1_DATABASE_ID: ${{ vars.STATS_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          DB_ID="${STATS_D1_DATABASE_ID:-}"
+          if [ -z "$DB_ID" ]; then
+            npx --yes wrangler@4 d1 list --json > "$RUNNER_TEMP/d1.json"
+            DB_ID=$(node -e 'const fs=require("fs"); const raw=fs.readFileSync(process.argv[1],"utf8"); const list=JSON.parse(raw.slice(raw.indexOf("["))); const db=list.find((item)=>item.name==="kumoroute-stats"); process.stdout.write(db && db.uuid ? db.uuid : "");' "$RUNNER_TEMP/d1.json")
+          fi
+          if [ -z "$DB_ID" ]; then
+            npx --yes wrangler@4 d1 create kumoroute-stats > "$RUNNER_TEMP/d1-create.txt"
+            DB_ID=$(grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' "$RUNNER_TEMP/d1-create.txt" | head -1 || true)
+          fi
+          if [ -z "$DB_ID" ]; then
+            echo "::error::Unable to determine D1 database id for kumoroute-stats"
+            exit 1
+          fi
+          sed -i "s/00000000-0000-0000-0000-000000000000/${DB_ID}/" wrangler.toml
+          npx --yes wrangler@4 d1 execute kumoroute-stats --remote --file=schema.sql --yes
+          npx --yes wrangler@4 deploy

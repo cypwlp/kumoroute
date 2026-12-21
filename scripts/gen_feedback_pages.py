@@ -1,8 +1,9 @@
 """Generate the three localized feedback pages.
 
-The site has no backend by design. These pages collect nothing themselves: they
-explain what to include in a report and deep-link into GitHub Issues with the
-template prefilled. Sensitive issues are routed to private security advisories.
+The feedback form has no backend: these pages explain what to include in a report
+and deep-link into GitHub Issues with the template prefilled. Sensitive issues are
+routed to private security advisories. The site-wide anonymous visit counters are
+described in the privacy policy.
 
   python scripts/gen_feedback_pages.py
   python scripts/gen_feedback_pages.py --check   # CI guard
@@ -24,8 +25,8 @@ REPO = "https://github.com/cypwlp/kumoroute"
 BASE = "https://cypwlp.github.io/kumoroute/"
 CSP = (
     "default-src 'self'; img-src 'self' data:; style-src 'self'; "
-    "script-src 'self'; connect-src 'self'; object-src 'none'; "
-    "base-uri 'self'; form-action 'none'"
+    "script-src 'self'; connect-src 'self' https://*.workers.dev http://localhost:* http://127.0.0.1:*; "
+    "object-src 'none'; base-uri 'self'; form-action 'none'"
 )
 
 
@@ -43,7 +44,7 @@ CONFIG = {
         "title": "回報問題或留言 — KumoRoute",
         "desc": "回報 KumoRoute 的問題或提出建議。送出前請先移除訂閱連結、IP 與敏感資訊；內容會寫入公開的 GitHub Issues。",
         "h1": "回報問題或留言",
-        "intro": "KumoRoute 沒有帳號或客服系統。問題與建議會直接寫到公開的 GitHub Issues —— 除了你主動貼上的內容，本站不會上傳任何資料。",
+        "intro": "KumoRoute 沒有帳號或客服系統。問題與建議會直接寫到公開的 GitHub Issues —— 除了你主動貼上的內容，本站只會傳送匿名的訪問、在線與下載統計（見隱私政策），不會上傳其他資料。",
         "note": "請先移除訂閱連結、節點網址、IP 位址、VPN 憑證與完整日誌。安全性漏洞請改用下面的「安全性問題」私下回報，不要公開張貼。",
         "nav": "主導覽",
         "download": "下載",
@@ -104,7 +105,7 @@ CONFIG = {
         "title": "Feedback & bug reports — KumoRoute",
         "desc": "Report a KumoRoute problem or suggest a feature. Remove subscription URLs, IPs and sensitive data first; reports go to public GitHub Issues.",
         "h1": "Feedback & bug reports",
-        "intro": "KumoRoute has no account or support desk. Reports go straight to public GitHub Issues — the site itself uploads nothing beyond what you choose to paste.",
+        "intro": "KumoRoute has no account or support desk. Reports go straight to public GitHub Issues — beyond what you choose to paste, the site only sends anonymous visit, online and download counters (see the privacy policy).",
         "note": "Remove subscription URLs, node addresses, IP addresses, VPN credentials and full logs first. For security vulnerabilities use the private “Security issue” link below instead of a public issue.",
         "nav": "Main",
         "download": "Download",
@@ -165,7 +166,7 @@ CONFIG = {
         "title": "反馈与问题回报 — KumoRoute",
         "desc": "回报 KumoRoute 问题或提出建议。送出前请先移除订阅链接、IP 与敏感资讯；内容会写入公开的 GitHub Issues。",
         "h1": "反馈与问题回报",
-        "intro": "KumoRoute 没有账号或客服系统。问题与建议会直接写到公开的 GitHub Issues —— 除了你主动贴上的内容，本站不会上传任何资料。",
+        "intro": "KumoRoute 没有账号或客服系统。问题与建议会直接写到公开的 GitHub Issues —— 除了你主动贴上的内容，本站只会发送匿名的访问、在线与下载统计（见隐私政策），不会上传其他资料。",
         "note": "请先移除订阅链接、节点网址、IP 地址、VPN 凭据与完整日志。安全性漏洞请改用下方的“安全性问题”私下回报，不要公开张贴。",
         "nav": "主导航",
         "download": "下载",
@@ -284,6 +285,8 @@ def page(key: str, c: dict) -> str:
 </main>
 <footer><div class="foot-inner"><div class="foot-brand"><img src="{prefix}assets/icon.png" alt="" width="256" height="256" decoding="async"><span>KumoRoute</span></div><p class="disclaimer">{c['disclaimer']}</p><p class="foot-links"><a href="./">{c['home']}</a><a href="{prefix}privacy.html">{c['privacy']}</a><a href="{prefix}terms.html">{c['terms']}</a><a href="{prefix}feedback.html">{c['feedback']}</a><a href="{REPO}">GitHub</a></p></div></footer>
 <script src="{prefix}app.js"></script>
+<script src="{prefix}stats-config.js"></script>
+<script src="{prefix}stats.js"></script>
 </body>
 </html>
 """

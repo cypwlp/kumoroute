@@ -72,6 +72,7 @@ jobs:
           node --check client/ui/i18n.js
           node --check client/ui/theme-boot.js
           node --check site/app.js
+          node --check site/stats.js
 
       - name: Use official crates.io in CI
         run: python -c "from pathlib import Path; Path('tauri/.cargo/config.toml').unlink(missing_ok=True)"

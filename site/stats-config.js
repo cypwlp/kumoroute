@@ -1,0 +1,1 @@
+window.KUMOROUTE_STATS_API = "";

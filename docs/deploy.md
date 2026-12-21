@@ -30,6 +30,19 @@ Release 說明；下載與網站仍走 GitHub Pages／Cloudflare Pages／騰訊�
 同一個 Pages 專案可綁多個自訂域名；若走 GitHub 整合方式，就不要同時啟用 Actions 部署，
 避免兩邊互相覆蓋。
 
+## 官網統計（Cloudflare Worker + D1）
+
+官網的匿名訪問次數、最近在線人數、下載點擊與 GitHub 實際下載計數由 `stats-worker/` 提供，資料表與前端設定細節見 `stats-worker/README.md`。
+
+1. 在 Cloudflare API Token 加入 **Workers Scripts:Edit**、**D1:Edit** 權限，設定 GitHub secrets `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`。
+2. push `stats-worker/` 後 `.github/workflows/deploy-stats.yml` 會自動建立／尋找 `kumoroute-stats` D1、執行 `schema.sql` 並部署 Worker；也可在 Actions 手動執行。
+3. 把部署輸出或 Cloudflare Dashboard 的 `https://kumoroute-stats.<subdomain>.workers.dev` 設為 repo 變數 `STATS_API_URL`（只想用既有 D1 時另可設 `STATS_D1_DATABASE_ID`）。
+4. 重新部署網站（push `site/**` 或手動 dispatch `Deploy site to GitHub Pages`），workflow 會呼叫 `python scripts/configure_stats.py "$STATS_API_URL"` 寫入 `site/stats-config.js`。未設定時前端統計保持關閉。
+5. 如綁定自訂域名，把新 origin 加進 `stats-worker/wrangler.toml` 的 `ALLOWED_ORIGINS`，並更新 `scripts/inline_css.py` 的 `CONNECT_SRC` 後重跑 `python scripts/inline_css.py`。
+6. 桌面 App 日後若要回報安裝／活躍數，可呼叫 `POST /api/install`（`installId` 需為 8–64 字元英數／`_`／`-` 的隨機識別碼，附 `version`、`platform`），無需再改 D1 schema；隱私政策需同步告知。
+
+騰訊雲鏡像透過 `packaging/deploy-tencent.sh` 或 `packaging/sync_mirror.sh` 同步 `site/` 時會沿用當下工作目錄的 `site/stats-config.js`；若要在鏡像站也送統計，先在本機設定該檔或直接使用已配置的部署產物。
+
 ## Gitee 程式碼鏡像
 
 1. 在 Gitee 建立空 repo（不要初始化 README）。

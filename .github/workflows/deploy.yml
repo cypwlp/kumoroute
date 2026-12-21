@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "site/**"
+      - "scripts/configure_stats.py"
       - ".github/workflows/deploy.yml"
   workflow_dispatch:
 
@@ -29,6 +30,14 @@ jobs:
         run: |
           python3 scripts/inline_css.py --check
           python3 scripts/gen_feedback_pages.py --check
+          python3 scripts/configure_stats.py --check
+      - name: Configure stats API origin
+        env:
+          STATS_API_URL: ${{ vars.STATS_API_URL }}
+        run: |
+          if [ -n "$STATS_API_URL" ]; then
+            python3 scripts/configure_stats.py "$STATS_API_URL"
+          fi
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:

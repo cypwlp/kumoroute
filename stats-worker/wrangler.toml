@@ -1,0 +1,17 @@
+name = "kumoroute-stats"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+
+[vars]
+ALLOWED_ORIGINS = "https://cypwlp.github.io,https://kumoroute.cypilu.cloud,http://kumoroute.cypilu.cloud,http://129.204.149.106,http://localhost:8000,http://127.0.0.1:8000,http://localhost:8788,http://127.0.0.1:8788"
+GITHUB_REPO = "cypwlp/kumoroute"
+
+[[d1_databases]]
+binding = "STATS_DB"
+database_name = "kumoroute-stats"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[triggers]
+crons = ["17 */6 * * *"]

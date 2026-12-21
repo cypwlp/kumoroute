@@ -2,8 +2,9 @@
 
 The stylesheet is the single source of truth; this script minifies it, inlines it
 as <style data-inline-css> and rewrites the style-src directive so the CSP stays
-strict (no 'unsafe-inline'). Inlining removes the one render-blocking request
-before first paint.
+strict (no 'unsafe-inline'), while also normalizing connect-src to the allowed
+stats Worker origins. Inlining removes the one render-blocking request before
+first paint.
 
   python scripts/inline_css.py           # regenerate
   python scripts/inline_css.py --check   # verify (used by CI)
@@ -29,6 +30,8 @@ STYLE_OPEN = '<style data-inline-css>'
 STYLE_RE = re.compile(r"<style data-inline-css>.*?</style>", re.S)
 LINK_RE = re.compile(r'\s*<link rel="stylesheet" href="[^"]*">')
 STYLE_SRC_RE = re.compile(r"style-src ([^;\"]*)")
+CONNECT_SRC = "connect-src 'self' https://*.workers.dev http://localhost:* http://127.0.0.1:*"
+CONNECT_SRC_RE = re.compile(r"connect-src ([^;\"]*)")
 
 
 def minify(css: str) -> str:
@@ -46,7 +49,8 @@ def csp_hash(text: str) -> str:
 
 
 def apply_csp(text: str, hash_value: str) -> str:
-    return STYLE_SRC_RE.sub(f"style-src 'self' {hash_value}", text)
+    text = STYLE_SRC_RE.sub(f"style-src 'self' {hash_value}", text)
+    return CONNECT_SRC_RE.sub(CONNECT_SRC, text)
 
 
 def inline_page(text: str) -> str:

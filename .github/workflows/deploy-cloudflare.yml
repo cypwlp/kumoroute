@@ -14,6 +14,7 @@ on:
     branches: [main]
     paths:
       - "site/**"
+      - "scripts/configure_stats.py"
       - ".github/workflows/deploy-cloudflare.yml"
   workflow_dispatch:
 
@@ -41,6 +42,15 @@ jobs:
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Cloudflare secrets not configured - skipping Pages deploy"
+          fi
+
+      - name: Configure stats API origin
+        if: steps.creds.outputs.enabled == 'true'
+        env:
+          STATS_API_URL: ${{ vars.STATS_API_URL }}
+        run: |
+          if [ -n "$STATS_API_URL" ]; then
+            python3 scripts/configure_stats.py "$STATS_API_URL"
           fi
 
       - name: Deploy site/

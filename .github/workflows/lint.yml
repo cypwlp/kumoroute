@@ -18,6 +18,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  stats-worker:
+    name: stats worker tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Test stats worker
+        working-directory: stats-worker
+        run: npm test
+
   rust:
     name: rustfmt + clippy
     runs-on: ubuntu-22.04
