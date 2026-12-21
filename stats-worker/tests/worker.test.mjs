@@ -272,8 +272,56 @@ test("syncs GitHub release download counts", async () => {
     assert.equal(stats.json.github_downloads_by_platform["mac-dmg"], 4);
     assert.equal(stats.json.github_synced_at, 1_800_000_000);
     assert.equal(calls.length, 1);
+    assert.equal(result.usedFallback, false);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("falls back to shields.io when the GitHub API is rate limited", async () => {
+  const env = createEnv({ githubRepo: "cypwlp/kumoroute" });
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  const shieldsCounts = {
+    "KumoRoute-win-x64-setup.exe": 118,
+    "KumoRoute-win-x64.zip": 69,
+    "KumoRoute-linux-x86_64.AppImage": 62,
+    "KumoRoute-linux-amd64.deb": 59,
+    "KumoRoute-macos-universal.dmg": 66,
+  };
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    if (String(url).startsWith("https://api.github.com/")) {
+      return new Response("rate limited", { status: 403 });
+    }
+    const asset = decodeURIComponent(String(url).split("/").pop().replace(/\.json$/, ""));
+    assert.ok(asset in shieldsCounts, `unexpected shields asset: ${asset}`);
+    return new Response(
+      JSON.stringify({ message: `${shieldsCounts[asset]} [${asset}]` }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
+  };
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    const result = await refreshGithubDownloads(env, 1_800_000_100);
+    assert.equal(result.usedFallback, true);
+    assert.equal(result.total, 374);
+    assert.deepEqual(result.platforms, {
+      "win-setup": 118,
+      "win-zip": 69,
+      "linux-appimage": 62,
+      "linux-deb": 59,
+      "mac-dmg": 66,
+    });
+    assert.equal(calls.length, 6);
+    const stats = await api(env, "/api/stats");
+    assert.equal(stats.json.github_downloads_total, 374);
+    assert.equal(stats.json.github_downloads_by_platform["win-setup"], 118);
+    assert.equal(stats.json.github_downloads_by_platform["linux-deb"], 59);
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.warn = originalWarn;
   }
 });
 
@@ -291,9 +339,11 @@ test("throttles failed GitHub sync attempts", async () => {
     const first = await api(env, "/api/stats");
     assert.equal(first.response.status, 200);
     assert.equal(first.json.github_downloads_total, 0);
+    const callsAfterFirst = calls;
+    assert.ok(callsAfterFirst >= 1);
     const second = await api(env, "/api/stats");
     assert.equal(second.response.status, 200);
-    assert.equal(calls, 1);
+    assert.equal(calls, callsAfterFirst);
   } finally {
     globalThis.fetch = originalFetch;
     console.error = originalConsoleError;

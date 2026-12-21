@@ -1,1 +1,1 @@
-window.KUMOROUTE_STATS_API = "";
+window.KUMOROUTE_STATS_API = "https://kumoroute-stats-api.pages.dev";

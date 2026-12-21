@@ -30,18 +30,22 @@ Release 說明；下載與網站仍走 GitHub Pages／Cloudflare Pages／騰訊�
 同一個 Pages 專案可綁多個自訂域名；若走 GitHub 整合方式，就不要同時啟用 Actions 部署，
 避免兩邊互相覆蓋。
 
-## 官網統計（Cloudflare Worker + D1）
+## 官網統計（Cloudflare Worker + Pages Functions + D1）
 
 官網的匿名訪問次數、最近在線人數、下載點擊與 GitHub 實際下載計數由 `stats-worker/` 提供，資料表與前端設定細節見 `stats-worker/README.md`。
 
-1. 在 Cloudflare API Token 加入 **Workers Scripts:Edit**、**D1:Edit** 權限，設定 GitHub secrets `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`。
-2. push `stats-worker/` 後 `.github/workflows/deploy-stats.yml` 會自動建立／尋找 `kumoroute-stats` D1、執行 `schema.sql` 並部署 Worker；也可在 Actions 手動執行。
-3. 把部署輸出或 Cloudflare Dashboard 的 `https://kumoroute-stats.<subdomain>.workers.dev` 設為 repo 變數 `STATS_API_URL`（只想用既有 D1 時另可設 `STATS_D1_DATABASE_ID`）。
-4. 重新部署網站（push `site/**` 或手動 dispatch `Deploy site to GitHub Pages`），workflow 會呼叫 `python scripts/configure_stats.py "$STATS_API_URL"` 寫入 `site/stats-config.js`。未設定時前端統計保持關閉。
-5. 如綁定自訂域名，把新 origin 加進 `stats-worker/wrangler.toml` 的 `ALLOWED_ORIGINS`，並更新 `scripts/inline_css.py` 的 `CONNECT_SRC` 後重跑 `python scripts/inline_css.py`。
-6. 桌面 App 日後若要回報安裝／活躍數，可呼叫 `POST /api/install`（`installId` 需為 8–64 字元英數／`_`／`-` 的隨機識別碼，附 `version`、`platform`），無需再改 D1 schema；隱私政策需同步告知。
+目前實際部署：
+- D1 資料庫：`kumoroute-stats`（ID `5ae9b63c-bf67-4223-9237-e3e74cec0aa1`，APAC）
+- 前端主要 API：`https://kumoroute-stats-api.pages.dev`（Cloudflare Pages Functions，`_worker.js` 只掛 `/api/*`，`site/stats-config.js` 已指向此網址；`workers.dev` 在中國大陸被 SNI 封鎖，因此不用作前端端點）
+- 選用 Worker：`https://kumoroute-stats.kumoroute.workers.dev`（含每 6 小時 GitHub 下載數 cron；GitHub API 被限流時改抓 shields.io 逐檔計數）
 
-騰訊雲鏡像透過 `packaging/deploy-tencent.sh` 或 `packaging/sync_mirror.sh` 同步 `site/` 時會沿用當下工作目錄的 `site/stats-config.js`；若要在鏡像站也送統計，先在本機設定該檔或直接使用已配置的部署產物。
+重新部署方式：
+1. 本機已 `npx wrangler login` 時，可直接依 `stats-worker/README.md` 的手動指令部署 Worker 與 Pages 專案；Pages 專案名稱為 `kumoroute-stats-api`，部署需加 `--force` 走既有 Pages 流程。
+2. 若之後設定 GitHub secrets `CLOUDFLARE_API_TOKEN`（Workers Scripts:Edit、D1:Edit）與 `CLOUDFLARE_ACCOUNT_ID`，`.github/workflows/deploy-stats.yml` 會自動部署 Worker 與 Pages Functions；`STATS_API_URL` 為選用覆寫。
+3. 如綁定自訂域名，把新 origin 加進 `stats-worker/wrangler.toml`、Pages 專案 vars 的 `ALLOWED_ORIGINS`，並更新 `scripts/inline_css.py` 的 `CONNECT_SRC` 後重跑 `python scripts/inline_css.py`。
+4. 桌面 App 日後若要回報安裝／活躍數，可呼叫 `POST /api/install`（`installId` 需為 8–64 字元英數／`_`／`-` 的隨機識別碼，附 `version`、`platform`）；隱私政策需同步告知。
+
+騰訊雲鏡像透過 `packaging/deploy-tencent.sh` 或 `packaging/sync_mirror.sh` 同步 `site/` 時會沿用當下工作目錄的 `site/stats-config.js`（已指向 pages.dev，鏡像站也可送統計）。
 
 ## Gitee 程式碼鏡像
 

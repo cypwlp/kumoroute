@@ -224,30 +224,62 @@ async function handleInstall(request, env, headers, now) {
   return jsonResponse({ ok: true }, 200, headers);
 }
 
+async function fetchShieldsDownloads(repo) {
+  const totals = Object.fromEntries(DOWNLOAD_PLATFORMS.map((platform) => [platform, 0]));
+  await Promise.all(
+    Object.entries(ASSET_PLATFORMS).map(async ([assetName, platform]) => {
+      const url = `https://img.shields.io/github/downloads/${repo}/${encodeURIComponent(assetName)}.json`;
+      const response = await fetch(url, {
+        headers: { "User-Agent": "KumoRouteStats/1.0", Accept: "application/json" },
+      });
+      if (!response.ok) throw new Error(`Shields API returned HTTP ${response.status}`);
+      const data = await response.json();
+      const text = String(data?.message || data?.value || "");
+      const match = /^(\d[\d,]*)/.exec(text);
+      if (!match) throw new Error("invalid Shields payload");
+      totals[platform] = Number(match[1].replace(/,/g, "")) || 0;
+    })
+  );
+  return totals;
+}
+
 export async function refreshGithubDownloads(env, now = Math.floor(Date.now() / 1000)) {
   await ensureSchema(env);
   const repo = String(env.GITHUB_REPO || "cypwlp/kumoroute");
   await counterSet(env.STATS_DB, "github:sync_attempt", now).run();
-  const response = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=100`, {
-    headers: {
-      "User-Agent": "KumoRouteStats/1.0",
-      Accept: "application/vnd.github+json",
-    },
-  });
-  if (!response.ok) throw new Error(`GitHub API returned HTTP ${response.status}`);
-  const releases = await response.json();
-  if (!Array.isArray(releases)) throw new Error("invalid GitHub releases payload");
   const totals = Object.fromEntries(DOWNLOAD_PLATFORMS.map((platform) => [platform, 0]));
   let total = 0;
-  for (const release of releases) {
-    const assets = Array.isArray(release?.assets) ? release.assets : [];
-    for (const asset of assets) {
-      const platform = ASSET_PLATFORMS[asset?.name];
-      if (!platform) continue;
-      const count = Math.max(0, Number(asset.download_count) || 0);
-      totals[platform] += count;
-      total += count;
+  let usedFallback = false;
+  try {
+    const response = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=100`, {
+      headers: {
+        "User-Agent": "KumoRouteStats/1.0",
+        Accept: "application/vnd.github+json",
+      },
+    });
+    if (!response.ok) throw new Error(`GitHub API returned HTTP ${response.status}`);
+    const releases = await response.json();
+    if (!Array.isArray(releases)) throw new Error("invalid GitHub releases payload");
+    for (const release of releases) {
+      const assets = Array.isArray(release?.assets) ? release.assets : [];
+      for (const asset of assets) {
+        const platform = ASSET_PLATFORMS[asset?.name];
+        if (!platform) continue;
+        const count = Math.max(0, Number(asset.download_count) || 0);
+        totals[platform] += count;
+        total += count;
+      }
     }
+  } catch (apiError) {
+    // GitHub's unauthenticated API is rate-limited on shared Cloudflare egress IPs.
+    // Shields.io mirrors the same per-asset counters and is much more forgiving.
+    usedFallback = true;
+    const fallbackTotals = await fetchShieldsDownloads(repo);
+    for (const platform of DOWNLOAD_PLATFORMS) {
+      totals[platform] = fallbackTotals[platform] || 0;
+      total += totals[platform];
+    }
+    console.warn("GitHub API unavailable, used shields.io fallback:", apiError?.message || apiError);
   }
   const db = env.STATS_DB;
   const statements = DOWNLOAD_PLATFORMS.map((platform) =>
@@ -256,7 +288,7 @@ export async function refreshGithubDownloads(env, now = Math.floor(Date.now() / 
   statements.push(counterSet(db, "github:download:total", total));
   statements.push(counterSet(db, "github:synced_at", now));
   await db.batch(statements);
-  return { total, platforms: totals };
+  return { total, platforms: totals, usedFallback };
 }
 
 async function handleStats(request, env, ctx, headers, now) {

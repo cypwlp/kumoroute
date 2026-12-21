@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -23,7 +24,10 @@ class SiteStatsTests(unittest.TestCase):
         )
         self.assertEqual(cs.render("http://localhost:8787"), 'window.KUMOROUTE_STATS_API = "http://localhost:8787";\n')
         self.assertEqual(cs.render(""), 'window.KUMOROUTE_STATS_API = "";\n')
-        self.assertEqual((ROOT / "site" / "stats-config.js").read_text(encoding="utf-8"), cs.render(""))
+        config_text = (ROOT / "site" / "stats-config.js").read_text(encoding="utf-8")
+        self.assertTrue(config_text.startswith("window.KUMOROUTE_STATS_API = "))
+        value = json.loads(config_text[len("window.KUMOROUTE_STATS_API = ") : -2])
+        self.assertEqual(value, cs.normalize(value))
         with self.assertRaises(SystemExit):
             cs.render("http://example.com")
         with self.assertRaises(SystemExit):
@@ -87,6 +91,8 @@ class SiteStatsTests(unittest.TestCase):
             workflow = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
             self.assertIn("scripts/configure_stats.py", workflow, name)
             self.assertIn("STATS_API_URL", workflow, name)
+        self.assertIn("pages deploy", stats_workflow)
+        self.assertIn("kumoroute-stats-api", stats_workflow)
 
     def test_privacy_faq_and_llms_disclose_website_statistics(self):
         checks = {

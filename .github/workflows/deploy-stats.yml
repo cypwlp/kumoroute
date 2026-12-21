@@ -78,6 +78,30 @@ jobs:
             echo "::error::Unable to determine D1 database id for kumoroute-stats"
             exit 1
           fi
-          sed -i "s/00000000-0000-0000-0000-000000000000/${DB_ID}/" wrangler.toml
+          sed -i "s/^database_id = \".*\"/database_id = \"${DB_ID}\"/" wrangler.toml
           npx --yes wrangler@4 d1 execute kumoroute-stats --remote --file=schema.sql --yes
           npx --yes wrangler@4 deploy
+          WORKDIR="$(mktemp -d)"
+          mkdir -p "$WORKDIR/public"
+          cp src/index.js "$WORKDIR/public/_worker.js"
+          printf '{"version":1,"include":["/api/*"],"exclude":[]}\n' > "$WORKDIR/public/_routes.json"
+          printf '<!doctype html><title>KumoRoute Stats</title>ok\n' > "$WORKDIR/public/index.html"
+          cat > "$WORKDIR/wrangler.toml" <<EOF
+          name = "kumoroute-stats-api"
+          pages_build_output_dir = "public"
+          compatibility_date = "2026-12-01"
+
+          [vars]
+          ALLOWED_ORIGINS = "https://cypwlp.github.io,https://kumoroute.cypilu.cloud,http://kumoroute.cypilu.cloud,http://129.204.149.106,http://localhost:8000,http://127.0.0.1:8000,http://localhost:8788,http://127.0.0.1:8788"
+          GITHUB_REPO = "cypwlp/kumoroute"
+
+          [[d1_databases]]
+          binding = "STATS_DB"
+          database_name = "kumoroute-stats"
+          database_id = "${DB_ID}"
+          EOF
+          (
+            cd "$WORKDIR"
+            npx --yes wrangler@4 pages project list 2>/dev/null | grep -q kumoroute-stats-api || npx --yes wrangler@4 pages project create kumoroute-stats-api --production-branch main --force
+            npx --yes wrangler@4 pages deploy public --project-name=kumoroute-stats-api --branch=main --commit-dirty=true --force
+          )

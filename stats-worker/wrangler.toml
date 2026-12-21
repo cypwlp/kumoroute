@@ -11,7 +11,7 @@ GITHUB_REPO = "cypwlp/kumoroute"
 [[d1_databases]]
 binding = "STATS_DB"
 database_name = "kumoroute-stats"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "5ae9b63c-bf67-4223-9237-e3e74cec0aa1"
 
 [triggers]
 crons = ["17 */6 * * *"]

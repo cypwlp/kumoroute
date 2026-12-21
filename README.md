@@ -117,7 +117,7 @@ Pages：Settings → Pages → Source 選「GitHub Actions」，推送後自動�
 - 三語靜態頁面：`site/`（繁中，`x-default`）、`site/zh-cn/`（简中）、`site/en/`（English）；三者的 `hreflang` 與 `sitemap.xml` 必須同步修改，子目錄用相對路径（`../assets/`）以同時相容 GitHub Pages 子路径與 Cloudflare 根域名。
 - 法務頁同样有三語版本：`privacy.html` / `terms.html` 與兩個子目錄下的同名頁；翻譯頁頂端註明「繁中原文為準」，修改任一版本時其餘兩個語言也必須同步。
 - 回報入口：`feedback.html` 與兩個子目錄下的同名頁由 `scripts/gen_feedback_pages.py` 產生（三語 + hreflang + 預填 GitHub Issue 連結）；改完執行 `python scripts/gen_feedback_pages.py`，部署 workflow 會檢查是否與原始碼同步。
-- 官網統計：`site/stats.js` 在使用者未啟用 Do Not Track 時回報匿名訪問、在線心跳與下載點擊；API 位於 `stats-worker/`（Cloudflare Worker + D1，`.github/workflows/deploy-stats.yml`）。預設 `site/stats-config.js` 為空字串，前端完全不發請求；部署 Worker 後把 `workers.dev` 網址設為 repo 變數 `STATS_API_URL`，網站部署 workflow 會自動寫入設定。CSP 的 `connect-src` 由 `scripts/inline_css.py` 統一維護。
+- 官網統計：`site/stats.js` 在使用者未啟用 Do Not Track 時回報匿名訪問、在線心跳與下載點擊；API 位於 `stats-worker/`（Cloudflare Worker + Pages Functions + D1，`.github/workflows/deploy-stats.yml`）。目前 `site/stats-config.js` 指向 `https://kumoroute-stats-api.pages.dev`（`pages.dev` 在中國大陸可連線，`workers.dev` 會被 SNI 封鎖）；若設定 repo 變數 `STATS_API_URL`，網站部署 workflow 會自動覆寫該檔。CSP 的 `connect-src` 由 `scripts/inline_css.py` 統一維護。
 - CSS 內聯：`site/style.css` 是唯一來源，改完執行 `python scripts/inline_css.py`，它會把壓縮後的 CSS 內聯到頁面、寫回 `_headers`，並用 `sha256` 寫進 CSP（不用 `unsafe-inline`），同時統一更新 `connect-src` 允許統計 Worker。部署 workflow 會跑 `--check`，忘記重生就擋下部署。
 - `python scripts/release.py <version>` 會同步版本字串（含三個語言的頁面與快取參數）並刷新 `site/sitemap.xml` 的 `<lastmod>`。
 
