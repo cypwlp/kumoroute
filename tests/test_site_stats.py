@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CONNECT_SRC = "connect-src 'self' https://*.workers.dev http://localhost:* http://127.0.0.1:*"
+CONNECT_SRC = "connect-src 'self' https://kumoroute-stats-api.pages.dev https://*.workers.dev http://localhost:* http://127.0.0.1:*"
 
 
 def load_configure_stats():

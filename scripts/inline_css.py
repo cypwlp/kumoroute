@@ -30,7 +30,7 @@ STYLE_OPEN = '<style data-inline-css>'
 STYLE_RE = re.compile(r"<style data-inline-css>.*?</style>", re.S)
 LINK_RE = re.compile(r'\s*<link rel="stylesheet" href="[^"]*">')
 STYLE_SRC_RE = re.compile(r"style-src ([^;\"]*)")
-CONNECT_SRC = "connect-src 'self' https://*.workers.dev http://localhost:* http://127.0.0.1:*"
+CONNECT_SRC = "connect-src 'self' https://kumoroute-stats-api.pages.dev https://*.workers.dev http://localhost:* http://127.0.0.1:*"
 CONNECT_SRC_RE = re.compile(r"connect-src ([^;\"]*)")
 
 
