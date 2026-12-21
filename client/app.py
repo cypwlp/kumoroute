@@ -31,7 +31,7 @@ import yaml
 
 APP_NAME = "KumoRoute"
 LEGACY_APP_NAME = "MyClash"
-APP_VERSION = "0.8.12"
+APP_VERSION = "0.8.13"
 CREATE_NO_WINDOW = 0x08000000
 SUB_UA = f"KumoRoute/{APP_VERSION}"
 TEST_URL = "https://cp.cloudflare.com/generate_204"
@@ -304,6 +304,34 @@ def parse_sha256sums(text: str, filename: str) -> str | None:
             if parts[-1].lstrip("*") == wanted and re.fullmatch(r"[0-9a-f]{64}", digest):
                 return digest
     return None
+
+
+UPDATE_MAX_BYTES = 700 * 1024 * 1024
+
+
+def parse_content_range(value: str) -> tuple[int, int | None] | None:
+    text = (value or "").strip()
+    if not text.startswith("bytes "):
+        return None
+    try:
+        range_part, total_part = text[6:].split("/", 1)
+        start_text, _end_text = range_part.split("-", 1)
+        start = int(start_text.strip())
+        total_text = total_part.strip()
+        total = None if total_text == "*" else int(total_text)
+    except (TypeError, ValueError):
+        return None
+    return start, total
+
+
+def parse_unsatisfied_range_total(value: str) -> int | None:
+    text = (value or "").strip()
+    if not text.startswith("bytes */"):
+        return None
+    try:
+        return int(text[8:].strip())
+    except ValueError:
+        return None
 
 
 VPN_REGISTRY_KEY = r"SYSTEM\CurrentControlSet\Services\RasMan\Parameters\Config\VpnCostedNetworkSettings"
@@ -1309,6 +1337,7 @@ class Api:
             "percent": 0,
             "path": None,
             "error": None,
+            "resumed": False,
         }
 
     # ---- state ----
@@ -1890,6 +1919,7 @@ class Api:
         folder.mkdir(parents=True, exist_ok=True)
         destination = folder / safe_name
         partial = destination.with_name(destination.name + ".part")
+        meta_path = destination.with_name(destination.name + ".part.json")
         if progress:
             progress(0, 0, "verifying")
         with urllib.request.urlopen(urllib.request.Request(sha256_url, headers={"User-Agent": SUB_UA}), timeout=30) as response:
@@ -1897,63 +1927,178 @@ class Api:
         expected = parse_sha256sums(sums, safe_name)
         if not expected:
             raise ValueError("找不到更新檔的 SHA256 校驗值")
-        request = urllib.request.Request(url, headers={"User-Agent": SUB_UA})
-        with urllib.request.urlopen(request, timeout=120) as response:
-            status = int(getattr(response, "status", 200))
-            if status < 200 or status >= 300:
-                raise ValueError(f"更新伺服器回應 HTTP {status}")
-            total = int(response.headers.get("Content-Length") or 0)
-            if total <= 0 or total > 700 * 1024 * 1024:
-                raise ValueError("更新檔大小無效或超過安全上限")
-            digest = hashlib.sha256()
-            written = 0
-            last_report = 0.0
-            if progress:
-                progress(0, total, "downloading")
-            with partial.open("wb") as handle:
-                while True:
-                    if cancel_event and cancel_event.is_set():
-                        raise ValueError("更新下載已取消")
-                    chunk = response.read(1024 * 256)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    if written > total:
-                        raise ValueError("更新檔大小超出宣告值")
-                    digest.update(chunk)
-                    handle.write(chunk)
-                    now = time.monotonic()
-                    if progress and (written == total or now - last_report >= 0.15):
-                        progress(written, total, "downloading")
-                        last_report = now
-            if written != total:
-                raise ValueError("更新檔下載不完整")
-            if progress:
-                progress(written, total, "verifying")
-            if digest.hexdigest().lower() != expected:
-                raise ValueError("更新檔 SHA256 校驗失敗")
-            partial.replace(destination)
-        return destination
+
+        def read_meta() -> dict:
+            try:
+                meta = json.loads(meta_path.read_text("utf-8"))
+            except (OSError, ValueError):
+                return {}
+            return meta if isinstance(meta, dict) else {}
+
+        def clear_partial() -> None:
+            partial.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+
+        meta = read_meta()
+        meta_valid = str(meta.get("sha256", "")).lower() == expected.lower() and meta.get("url") == url
+        if not partial.is_file() or not meta_valid:
+            clear_partial()
+
+        full_retry_available = True
+        while True:
+            offset = partial.stat().st_size if partial.is_file() else 0
+            if offset > UPDATE_MAX_BYTES:
+                clear_partial()
+                offset = 0
+            meta = read_meta()
+            headers = {"User-Agent": SUB_UA}
+            if offset > 0:
+                headers["Range"] = f"bytes={offset}-"
+                validator = meta.get("etag") or meta.get("last_modified") or ""
+                if validator:
+                    headers["If-Range"] = validator
+            request = urllib.request.Request(url, headers=headers)
+            try:
+                response = urllib.request.urlopen(request, timeout=30)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416:
+                    content_range = exc.headers.get("Content-Range", "") if exc.headers else ""
+                    exc.close()
+                    total = parse_unsatisfied_range_total(content_range)
+                    if offset > 0 and total == offset and partial.is_file() and partial.stat().st_size == total:
+                        digest = hashlib.sha256()
+                        with partial.open("rb") as existing:
+                            while True:
+                                chunk = existing.read(1024 * 256)
+                                if not chunk:
+                                    break
+                                digest.update(chunk)
+                        if digest.hexdigest().lower() == expected.lower():
+                            partial.replace(destination)
+                            meta_path.unlink(missing_ok=True)
+                            if progress:
+                                progress(total, total, "complete", True)
+                            return destination
+                    if full_retry_available:
+                        full_retry_available = False
+                        clear_partial()
+                        continue
+                    raise ValueError("更新檔續傳失敗（HTTP 416）") from exc
+                exc.close()
+                raise ValueError(f"更新伺服器回應 HTTP {exc.code}") from exc
+            except OSError as exc:
+                raise ValueError(f"下載更新失敗：{exc}") from exc
+
+            with response:
+                status = int(getattr(response, "status", 200))
+                etag = response.headers.get("ETag", "") or ""
+                last_modified = response.headers.get("Last-Modified", "") or ""
+                if status == 206:
+                    parsed = parse_content_range(response.headers.get("Content-Range", ""))
+                    if not parsed or parsed[0] != offset or parsed[1] is None:
+                        if full_retry_available:
+                            full_retry_available = False
+                            clear_partial()
+                            continue
+                        raise ValueError("更新伺服器回傳的續傳資訊無效")
+                    start_offset, total = parsed[0], parsed[1]
+                    resumed = offset > 0
+                elif status == 200:
+                    if offset > 0:
+                        partial.unlink(missing_ok=True)
+                        meta_path.unlink(missing_ok=True)
+                    start_offset = 0
+                    try:
+                        total = int(response.headers.get("Content-Length") or 0)
+                    except ValueError:
+                        total = 0
+                    resumed = False
+                else:
+                    raise ValueError(f"更新伺服器回應 HTTP {status}")
+                if total <= 0 or total > UPDATE_MAX_BYTES:
+                    clear_partial()
+                    raise ValueError("更新檔大小無效或超過安全上限")
+                if start_offset > 0 and (not partial.is_file() or partial.stat().st_size != start_offset):
+                    if full_retry_available:
+                        full_retry_available = False
+                        clear_partial()
+                        continue
+                    raise ValueError("續傳檔狀態不一致")
+                meta_path.write_text(json.dumps({
+                    "sha256": expected,
+                    "url": url,
+                    "etag": etag,
+                    "last_modified": last_modified,
+                }), "utf-8")
+                digest = hashlib.sha256()
+                if start_offset > 0:
+                    with partial.open("rb") as existing:
+                        while True:
+                            chunk = existing.read(1024 * 256)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                written = start_offset
+                last_report = 0.0
+                if progress:
+                    progress(written, total, "downloading", resumed)
+                overflow = False
+                mode = "ab" if start_offset > 0 else "wb"
+                with partial.open(mode) as handle:
+                    while True:
+                        if cancel_event and cancel_event.is_set():
+                            raise ValueError("更新下載已取消")
+                        try:
+                            chunk = response.read(1024 * 256)
+                        except OSError as exc:
+                            raise ValueError(f"讀取更新失敗：{exc}") from exc
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > total:
+                            overflow = True
+                            break
+                        digest.update(chunk)
+                        handle.write(chunk)
+                        now = time.monotonic()
+                        if progress and (written == total or now - last_report >= 0.15):
+                            progress(written, total, "downloading", resumed)
+                            last_report = now
+                if overflow:
+                    clear_partial()
+                    raise ValueError("更新檔大小超出宣告值")
+                if progress:
+                    progress(written, total, "downloading", resumed)
+                if written != total:
+                    raise ValueError("更新檔下載不完整")
+                if progress:
+                    progress(written, total, "verifying", resumed)
+                if digest.hexdigest().lower() != expected.lower():
+                    clear_partial()
+                    if full_retry_available:
+                        full_retry_available = False
+                        continue
+                    raise ValueError("更新檔 SHA256 校驗失敗")
+                partial.replace(destination)
+                meta_path.unlink(missing_ok=True)
+                if progress:
+                    progress(written, total, "complete", resumed)
+                return destination
 
     def install_update(self, url: str, filename: str, sha256_url: str = "") -> dict:
         try:
             destination = self._perform_update_download(url, filename, sha256_url)
             return {"ok": True, "path": str(destination), "filename": destination.name}
         except Exception as exc:
-            try:
-                partial = (Path.home() / "Downloads" / Path(filename or "").name).with_name(Path(filename or "").name + ".part")
-                partial.unlink(missing_ok=True)
-            except OSError:
-                pass
             return {"ok": False, "error": f"下載更新失敗：{exc}"}
 
     def start_update_download(self, url: str, filename: str, sha256_url: str = "") -> dict:
         if self._update_status_snapshot().get("active"):
             return {"ok": False, "error": "已有更新正在下載"}
         self._update_cancel.clear()
-        status = self._set_update_status(active=True, phase="verifying", received=0, total=0, percent=0, path=None, error=None)
+        status = self._set_update_status(active=True, phase="verifying", received=0, total=0, percent=0, path=None, error=None, resumed=False)
 
-        def progress(received, total, phase):
+        def progress(received, total, phase, resumed=False):
             percent = round((received / total) * 100) if total else 0
             self._set_update_status(
                 active=phase in ("downloading", "verifying"),
@@ -1961,6 +2106,7 @@ class Api:
                 received=received,
                 total=total,
                 percent=min(100, percent),
+                resumed=bool(resumed),
             )
 
         def worker():

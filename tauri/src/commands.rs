@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -46,7 +46,8 @@ impl Default for UpdateDownloadState {
                 "total": 0,
                 "percent": 0,
                 "path": null,
-                "error": null
+                "error": null,
+                "resumed": false
             }))),
         }
     }
@@ -61,7 +62,8 @@ impl UpdateDownloadState {
             "total": 0,
             "percent": 0,
             "path": null,
-            "error": "更新狀態鎖定失敗"
+            "error": "更新狀態鎖定失敗",
+            "resumed": false
         }))
     }
 
@@ -1903,13 +1905,14 @@ pub fn check_update() -> Value {
     })
 }
 
-fn set_update_download_progress(
+fn set_update_download_progress_state(
     progress: Option<&UpdateDownloadState>,
     phase: &str,
     received: u64,
     total: u64,
     path: Option<&Path>,
     error: Option<&str>,
+    resumed: bool,
 ) {
     let Some(progress) = progress else {
         return;
@@ -1927,8 +1930,327 @@ fn set_update_download_progress(
         "total": total,
         "percent": percent,
         "path": path.map(|v| v.to_string_lossy().to_string()),
-        "error": error
+        "error": error,
+        "resumed": resumed
     }));
+}
+
+fn set_update_download_progress(
+    progress: Option<&UpdateDownloadState>,
+    phase: &str,
+    received: u64,
+    total: u64,
+    path: Option<&Path>,
+    error: Option<&str>,
+) {
+    set_update_download_progress_state(progress, phase, received, total, path, error, false);
+}
+
+const UPDATE_MAX_BYTES: u64 = 700 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct UpdatePartialMeta {
+    sha256: String,
+    url: String,
+    #[serde(default)]
+    etag: String,
+    #[serde(default)]
+    last_modified: String,
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, _end) = range.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let total = match total.trim() {
+        "*" => None,
+        other => Some(other.parse::<u64>().ok()?),
+    };
+    Some((start, total))
+}
+
+fn parse_unsatisfied_range_total(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    rest.strip_prefix("*/")?.trim().parse::<u64>().ok()
+}
+
+fn clear_update_partial(partial: &Path, meta: &Path) {
+    let _ = fs::remove_file(partial);
+    let _ = fs::remove_file(meta);
+}
+
+fn write_update_partial_meta(meta_path: &Path, meta: &UpdatePartialMeta) -> Result<(), String> {
+    let text = serde_json::to_string(meta).map_err(|e| format!("寫入續傳資訊失敗：{e}"))?;
+    fs::write(meta_path, text).map_err(|e| format!("寫入續傳資訊失敗：{e}"))
+}
+
+fn read_update_partial_meta(meta_path: &Path) -> Option<UpdatePartialMeta> {
+    serde_json::from_str(&fs::read_to_string(meta_path).ok()?).ok()
+}
+
+fn update_download_agent() -> ureq::Agent {
+    // `.timeout()` is an overall deadline: 120 seconds killed slow but progressing
+    // downloads and forced a restart from zero. Use connect + per-read/write stall
+    // timeouts instead; a stalled transfer fails and resumes via HTTP Range.
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(30))
+        .build()
+}
+
+fn verify_partial_sha256(path: &Path, expected: &str) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 262144];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(_) => return false,
+        }
+    }
+    format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected)
+}
+
+fn stream_update_body(
+    response: ureq::Response,
+    partial: &Path,
+    offset: u64,
+    total: u64,
+    resumed: bool,
+    progress: Option<&UpdateDownloadState>,
+) -> Result<(String, u64), String> {
+    let mut hasher = Sha256::new();
+    if offset > 0 {
+        let mut existing = File::open(partial).map_err(|e| format!("讀取續傳檔失敗：{e}"))?;
+        let mut buffer = [0u8; 262144];
+        let mut read_total = 0u64;
+        loop {
+            let read = existing.read(&mut buffer).map_err(|e| format!("讀取續傳檔失敗：{e}"))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            read_total += read as u64;
+        }
+        if read_total != offset {
+            return Err("續傳檔大小不一致".to_string());
+        }
+        drop(existing);
+    }
+    let mut file = if offset > 0 {
+        OpenOptions::new()
+            .append(true)
+            .open(partial)
+            .map_err(|e| format!("開啟續傳檔失敗：{e}"))?
+    } else {
+        File::create(partial).map_err(|e| format!("建立更新檔失敗：{e}"))?
+    };
+    let mut reader = response.into_reader();
+    let mut buffer = [0u8; 262144];
+    let mut written = offset;
+    let mut last_progress = Instant::now();
+    set_update_download_progress_state(progress, "downloading", written, total, None, None, resumed);
+    loop {
+        if progress.map(|state| state.cancel.load(Ordering::SeqCst)).unwrap_or(false) {
+            return Err("更新下載已取消".to_string());
+        }
+        let read = match reader.read(&mut buffer) {
+            Ok(read) => read,
+            Err(e) => {
+                set_update_download_progress_state(progress, "downloading", written, total, None, None, resumed);
+                return Err(format!("讀取更新失敗：{e}"));
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        written += read as u64;
+        if written > total {
+            return Err("更新檔大小超出宣告值".to_string());
+        }
+        hasher.update(&buffer[..read]);
+        file.write_all(&buffer[..read]).map_err(|e| format!("寫入更新失敗：{e}"))?;        if written == total || last_progress.elapsed() >= Duration::from_millis(120) {
+            set_update_download_progress_state(progress, "downloading", written, total, None, None, resumed);
+            last_progress = Instant::now();
+        }
+    }
+    file.sync_all().map_err(|e| format!("同步更新檔失敗：{e}"))?;
+    if written != total {
+        // Keep the `.part` file so the next attempt resumes with Range.
+        set_update_download_progress_state(progress, "downloading", written, total, None, None, resumed);
+        return Err("更新檔下載不完整".to_string());
+    }
+    set_update_download_progress_state(progress, "verifying", written, total, None, None, resumed);
+    Ok((format!("{:x}", hasher.finalize()), written))
+}
+
+fn download_update_into(
+    url: &str,
+    safe_name: &str,
+    expected: &str,
+    folder: &Path,
+    progress: Option<&UpdateDownloadState>,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(folder).map_err(|e| format!("無法建立下載資料夾：{e}"))?;
+    let destination = folder.join(safe_name);
+    let partial = folder.join(format!("{safe_name}.part"));
+    let meta_path = folder.join(format!("{safe_name}.part.json"));
+
+    let meta_valid = read_update_partial_meta(&meta_path)
+        .map(|meta| meta.sha256.eq_ignore_ascii_case(expected) && meta.url == url)
+        .unwrap_or(false);
+    if !partial.is_file() || !meta_valid {
+        clear_update_partial(&partial, &meta_path);
+    }
+
+    let agent = update_download_agent();
+    let mut full_retry_available = true;
+    loop {
+        let mut offset = fs::metadata(&partial).map(|meta| meta.len()).unwrap_or(0);
+        if offset > UPDATE_MAX_BYTES {
+            clear_update_partial(&partial, &meta_path);
+            offset = 0;
+        }
+        let meta = read_update_partial_meta(&meta_path);
+        let mut request = agent.get(url).set("User-Agent", SUB_UA);
+        if offset > 0 {
+            request = request.set("Range", &format!("bytes={offset}-"));
+            if let Some(meta) = meta.as_ref() {
+                let validator = if !meta.etag.is_empty() {
+                    meta.etag.as_str()
+                } else {
+                    meta.last_modified.as_str()
+                };
+                if !validator.is_empty() {
+                    request = request.set("If-Range", validator);
+                }
+            }
+        }
+        let response = match request.call() {
+            Ok(response) => response,
+            Err(ureq::Error::Status(416, response)) => {
+                let existing_total = response
+                    .header("Content-Range")
+                    .and_then(parse_unsatisfied_range_total);
+                if let Some(total) = existing_total {
+                    if offset > 0 && offset == total && verify_partial_sha256(&partial, expected) {
+                        if destination.exists() {
+                            fs::remove_file(&destination).map_err(|e| format!("覆寫更新檔失敗：{e}"))?;
+                        }
+                        fs::rename(&partial, &destination).map_err(|e| format!("儲存更新檔失敗：{e}"))?;
+                        let _ = fs::remove_file(&meta_path);
+                        set_update_download_progress(progress, "complete", total, total, Some(&destination), None);
+                        return Ok(destination);
+                    }
+                }
+                if full_retry_available {
+                    full_retry_available = false;
+                    clear_update_partial(&partial, &meta_path);
+                    continue;
+                }
+                return Err("更新檔續傳失敗（HTTP 416）".to_string());
+            }
+            Err(error) => return Err(format!("下載更新失敗：{error}")),
+        };
+
+        let status = response.status();
+        let (start_offset, total, resumed, etag, last_modified) = match status {
+            206 => {
+                let Some((start, total_opt)) = response.header("Content-Range").and_then(parse_content_range) else {
+                    if full_retry_available {
+                        full_retry_available = false;
+                        clear_update_partial(&partial, &meta_path);
+                        continue;
+                    }
+                    return Err("更新伺服器回傳無效的 Content-Range".to_string());
+                };
+                if start != offset {
+                    if full_retry_available {
+                        full_retry_available = false;
+                        clear_update_partial(&partial, &meta_path);
+                        continue;
+                    }
+                    return Err("更新伺服器回傳的續傳位置不一致".to_string());
+                }
+                let Some(total) = total_opt else {
+                    if full_retry_available {
+                        full_retry_available = false;
+                        clear_update_partial(&partial, &meta_path);
+                        continue;
+                    }
+                    return Err("更新伺服器未提供完整檔案大小".to_string());
+                };
+                (
+                    offset,
+                    total,
+                    offset > 0,
+                    response.header("ETag").unwrap_or("").to_string(),
+                    response.header("Last-Modified").unwrap_or("").to_string(),
+                )
+            }
+            200 => {
+                if offset > 0 {
+                    clear_update_partial(&partial, &meta_path);
+                }
+                let Some(total) = response.header("Content-Length").and_then(|value| value.parse::<u64>().ok()) else {
+                    return Err("更新檔缺少有效的 Content-Length".to_string());
+                };
+                (
+                    0,
+                    total,
+                    false,
+                    response.header("ETag").unwrap_or("").to_string(),
+                    response.header("Last-Modified").unwrap_or("").to_string(),
+                )
+            }
+            other => return Err(format!("更新伺服器回應 HTTP {other}")),
+        };
+        if total == 0 || total > UPDATE_MAX_BYTES {
+            clear_update_partial(&partial, &meta_path);
+            return Err("更新檔大小無效或超過安全上限".to_string());
+        }
+        if start_offset > 0 {
+            let length = fs::metadata(&partial).map(|meta| meta.len()).unwrap_or(0);
+            if length != start_offset {
+                if full_retry_available {
+                    full_retry_available = false;
+                    clear_update_partial(&partial, &meta_path);
+                    continue;
+                }
+                return Err("續傳檔狀態不一致".to_string());
+            }
+        }
+        write_update_partial_meta(
+            &meta_path,
+            &UpdatePartialMeta {
+                sha256: expected.to_string(),
+                url: url.to_string(),
+                etag,
+                last_modified,
+            },
+        )?;
+        let (actual, written) = stream_update_body(response, &partial, start_offset, total, resumed, progress)?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            clear_update_partial(&partial, &meta_path);
+            if full_retry_available {
+                full_retry_available = false;
+                continue;
+            }
+            return Err("更新檔 SHA256 校驗失敗".to_string());
+        }
+        if destination.exists() {
+            fs::remove_file(&destination).map_err(|e| format!("覆寫更新檔失敗：{e}"))?;
+        }
+        fs::rename(&partial, &destination).map_err(|e| format!("儲存更新檔失敗：{e}"))?;
+        let _ = fs::remove_file(&meta_path);
+        set_update_download_progress(progress, "complete", written, total, Some(&destination), None);
+        return Ok(destination);
+    }
 }
 
 fn download_update(
@@ -1950,9 +2272,6 @@ fn download_update(
     let folder = dirs::download_dir()
         .or_else(|| dirs::home_dir().map(|p| p.join("Downloads")))
         .unwrap_or_else(data_dir);
-    fs::create_dir_all(&folder).map_err(|e| format!("無法建立下載資料夾：{e}"))?;
-    let destination = folder.join(safe_name);
-    let partial = folder.join(format!("{safe_name}.part"));
     set_update_download_progress(progress, "verifying", 0, 0, None, None);
 
     let sums = ureq::get(checksum_url)
@@ -1963,67 +2282,7 @@ fn download_update(
         .into_string()
         .map_err(|e| format!("讀取校驗檔失敗：{e}"))?;
     let expected = parse_sha256sums(&sums, safe_name).ok_or_else(|| "找不到更新檔的 SHA256 校驗值".to_string())?;
-
-    let response = ureq::get(url)
-        .set("User-Agent", SUB_UA)
-        .timeout(Duration::from_secs(120))
-        .call()
-        .map_err(|e| format!("下載更新失敗：{e}"))?;
-    let status = response.status();
-    if !(200..300).contains(&status) {
-        return Err(format!("更新伺服器回應 HTTP {status}"));
-    }
-    let total = response
-        .header("Content-Length")
-        .and_then(|v| v.parse::<u64>().ok())
-        .ok_or_else(|| "更新檔缺少有效的 Content-Length".to_string())?;
-    if total == 0 || total > 700 * 1024 * 1024 {
-        return Err("更新檔大小無效或超過安全上限".to_string());
-    }
-    let mut reader = response.into_reader();
-    let mut file = File::create(&partial).map_err(|e| format!("建立更新檔失敗：{e}"))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 262144];
-    let mut written = 0u64;
-    let mut last_progress = Instant::now();
-    set_update_download_progress(progress, "downloading", 0, total, None, None);
-    let result = (|| -> Result<(), String> {
-        loop {
-            if progress.map(|state| state.cancel.load(Ordering::SeqCst)).unwrap_or(false) {
-                return Err("更新下載已取消".to_string());
-            }
-            let read = reader.read(&mut buffer).map_err(|e| format!("讀取更新失敗：{e}"))?;
-            if read == 0 {
-                break;
-            }
-            written += read as u64;
-            if written > total {
-                return Err("更新檔大小超出宣告值".to_string());
-            }
-            hasher.update(&buffer[..read]);
-            file.write_all(&buffer[..read]).map_err(|e| format!("寫入更新失敗：{e}"))?;
-            if written == total || last_progress.elapsed() >= Duration::from_millis(120) {
-                set_update_download_progress(progress, "downloading", written, total, None, None);
-                last_progress = Instant::now();
-            }
-        }
-        file.sync_all().map_err(|e| format!("同步更新檔失敗：{e}"))?;
-        if written != total {
-            return Err("更新檔下載不完整".to_string());
-        }
-        set_update_download_progress(progress, "verifying", written, total, None, None);
-        let actual = format!("{:x}", hasher.finalize());
-        if actual != expected {
-            return Err("更新檔 SHA256 校驗失敗".to_string());
-        }
-        fs::rename(&partial, &destination).map_err(|e| format!("儲存更新檔失敗：{e}"))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&partial);
-    }
-    result?;
-    set_update_download_progress(progress, "complete", written, total, Some(&destination), None);
-    Ok(destination)
+    download_update_into(url, safe_name, &expected, &folder, progress)
 }
 
 fn open_update_installer(path: &str) -> Result<(), String> {
@@ -2083,8 +2342,7 @@ pub fn start_update_download(
         return err("已有更新正在下載");
     }
     download.cancel.store(false, Ordering::SeqCst);
-    set_update_download_progress(Some(&download), "verifying", 0, 0, None, None);
-    let initial_status = download.snapshot();
+    set_update_download_progress(Some(&download), "verifying", 0, 0, None, None);    let initial_status = download.snapshot();
     let worker = download.clone();
     std::thread::spawn(move || {
         match download_update(&url, &filename, &sha256_url, Some(&worker)) {
@@ -2095,7 +2353,11 @@ pub fn start_update_download(
                 } else {
                     "error"
                 };
-                set_update_download_progress(Some(&worker), phase, 0, 0, None, Some(&e));
+                let latest = worker.snapshot();
+                let received = latest.get("received").and_then(Value::as_u64).unwrap_or(0);
+                let total = latest.get("total").and_then(Value::as_u64).unwrap_or(0);
+                let resumed = latest.get("resumed").and_then(Value::as_bool).unwrap_or(false);
+                set_update_download_progress_state(Some(&worker), phase, received, total, None, Some(&e), resumed);
             }
         }
     });
@@ -3493,11 +3755,11 @@ mod update_tests {
     fn release() -> Value {
         json!({
             "assets": [
-                {"name": "KumoRoute-win-x64-setup.exe", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-win-x64-setup.exe", "size": 23000000},
-                {"name": "KumoRoute-win-x64.zip", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-win-x64.zip", "size": 30000000},
-                {"name": "KumoRoute-macos-universal.dmg", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-macos-universal.dmg", "size": 54000000},
-                {"name": "KumoRoute-linux-x86_64.AppImage", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-linux-x86_64.AppImage", "size": 108000000},
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/SHA256SUMS.txt", "size": 600}
+                {"name": "KumoRoute-win-x64-setup.exe", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/KumoRoute-win-x64-setup.exe", "size": 23000000},
+                {"name": "KumoRoute-win-x64.zip", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/KumoRoute-win-x64.zip", "size": 30000000},
+                {"name": "KumoRoute-macos-universal.dmg", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/KumoRoute-macos-universal.dmg", "size": 54000000},
+                {"name": "KumoRoute-linux-x86_64.AppImage", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/KumoRoute-linux-x86_64.AppImage", "size": 108000000},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/SHA256SUMS.txt", "size": 600}
             ]
         })
     }
@@ -3534,7 +3796,7 @@ mod update_tests {
         let digest = "a".repeat(64);
         let sums = format!("{digest}  KumoRoute-win-x64-setup.exe\n");
         assert_eq!(parse_sha256sums(&sums, "KumoRoute-win-x64-setup.exe"), Some(digest));
-        assert!(safe_update_url("https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/file.exe"));
+        assert!(safe_update_url("https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/file.exe"));
         assert!(safe_update_url("http://129.204.149.106/downloads/KumoRoute-win-x64-setup.exe"));
         assert!(!safe_update_url("https://evil.example/file.exe"));
         assert!(!safe_update_url("http://github.com/file.exe"));
@@ -3553,5 +3815,325 @@ mod update_tests {
         assert!(!data.force_disable_ipv6);
         assert!(!data.vpn_proxy_pending);
         assert_eq!(data.network_mode, "coexist");
+    }
+
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        format!("{:x}", hasher.finalize())
+    }
+
+    fn temp_update_dir(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kumoroute-update-test-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn read_request_head(stream: &mut TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 2048];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    data.extend_from_slice(&buffer[..read]);
+                    if data.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&data).to_string()
+    }
+
+    fn raw_response(status: &str, headers: &[(&str, String)], body: &[u8]) -> Vec<u8> {
+        let mut text = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+        for (name, value) in headers {
+            text.push_str(&format!("{name}: {value}\r\n"));
+        }
+        text.push_str("\r\n");
+        let mut out = text.into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn spawn_test_server<F>(expected_requests: usize, mut handler: F) -> (String, std::thread::JoinHandle<Vec<String>>)
+    where
+        F: FnMut(&str, usize) -> Vec<u8> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while heads.len() < expected_requests && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let head = read_request_head(&mut stream);
+                        heads.push(head.clone());
+                        let response = handler(&head, heads.len() - 1);
+                        let _ = stream.write_all(&response);
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(Shutdown::Write);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            heads
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn partial_meta(digest: &str, url: &str, etag: &str) -> String {
+        serde_json::to_string(&UpdatePartialMeta {
+            sha256: digest.to_string(),
+            url: url.to_string(),
+            etag: etag.to_string(),
+            last_modified: String::new(),
+        })
+        .expect("meta json")
+    }
+
+    #[test]
+    fn parses_content_range_headers() {
+        assert_eq!(parse_content_range("bytes 5-99/100"), Some((5, Some(100))));
+        assert_eq!(parse_content_range("bytes 0-9/*"), Some((0, None)));
+        assert_eq!(parse_content_range("items 0-9/10"), None);
+        assert_eq!(parse_content_range("bytes bad"), None);
+        assert_eq!(parse_unsatisfied_range_total("bytes */100"), Some(100));
+        assert_eq!(parse_unsatisfied_range_total("bytes 0-1/100"), None);
+    }
+
+    #[test]
+    fn resumes_partial_download_with_range_request() {
+        let content: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(3)).collect();
+        let digest = sha256_hex(&content);
+        let dir = temp_update_dir("resume");
+        let folder = dir.join("downloads");
+        let name = "KumoRoute-win-x64-setup.exe";
+        let expected_content = content.clone();
+        let (base, server) = spawn_test_server(1, move |head, _| {
+            let lower = head.to_ascii_lowercase();
+            assert!(lower.contains("range: bytes=10-"), "missing range header: {head}");
+            assert!(lower.contains("if-range: \"v1\""), "missing if-range header: {head}");
+            let body = &expected_content[10..];
+            raw_response(
+                "206 Partial Content",
+                &[
+                    (
+                        "Content-Range",
+                        format!("bytes 10-{}/{}", expected_content.len() - 1, expected_content.len()),
+                    ),
+                    ("Content-Length", body.len().to_string()),
+                    ("ETag", "\"v1\"".to_string()),
+                ],
+                body,
+            )
+        });
+        fs::create_dir_all(&folder).unwrap();
+        let url = format!("{base}/{name}");
+        fs::write(folder.join(format!("{name}.part")), &content[..10]).unwrap();
+        fs::write(folder.join(format!("{name}.part.json")), partial_meta(&digest, &url, "\"v1\"")).unwrap();
+        let state = UpdateDownloadState::default();
+        let destination = download_update_into(&url, name, &digest, &folder, Some(&state)).expect("resumed download");
+        let heads = server.join().unwrap();
+        assert_eq!(heads.len(), 1);
+        assert_eq!(fs::read(&destination).unwrap(), content);
+        assert!(!folder.join(format!("{name}.part")).exists());
+        assert!(!folder.join(format!("{name}.part.json")).exists());
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.get("phase").and_then(Value::as_str), Some("complete"));
+        assert_eq!(snapshot.get("percent").and_then(Value::as_u64), Some(100));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keeps_partial_after_interrupted_stream_and_resumes() {
+        let content: Vec<u8> = (0..96u8).map(|i| i.wrapping_mul(7).wrapping_add(1)).collect();
+        let digest = sha256_hex(&content);
+        let dir = temp_update_dir("interrupt");
+        let folder = dir.join("downloads");
+        let name = "KumoRoute-win-x64-setup.exe";
+        let expected_content = content.clone();
+        let (base, server) = spawn_test_server(2, move |head, index| {
+            let lower = head.to_ascii_lowercase();
+            if index == 0 {
+                assert!(!lower.contains("range:"), "first attempt must not send range: {head}");
+                raw_response(
+                    "200 OK",
+                    &[
+                        ("Content-Length", expected_content.len().to_string()),
+                        ("ETag", "\"v2\"".to_string()),
+                    ],
+                    &expected_content[..20],
+                )
+            } else {
+                assert!(lower.contains("range: bytes=20-"), "missing resume range: {head}");
+                assert!(lower.contains("if-range: \"v2\""), "missing if-range: {head}");
+                let body = &expected_content[20..];
+                raw_response(
+                    "206 Partial Content",
+                    &[
+                        (
+                            "Content-Range",
+                            format!("bytes 20-{}/{}", expected_content.len() - 1, expected_content.len()),
+                        ),
+                        ("Content-Length", body.len().to_string()),
+                        ("ETag", "\"v2\"".to_string()),
+                    ],
+                    body,
+                )
+            }
+        });
+        let url = format!("{base}/{name}");
+        let state = UpdateDownloadState::default();
+        let first = download_update_into(&url, name, &digest, &folder, Some(&state));
+        assert!(first.is_err());
+        assert_eq!(fs::metadata(folder.join(format!("{name}.part"))).unwrap().len(), 20);
+        assert!(folder.join(format!("{name}.part.json")).is_file());
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.get("received").and_then(Value::as_u64), Some(20));
+        assert_eq!(snapshot.get("total").and_then(Value::as_u64), Some(96));
+
+        let destination = download_update_into(&url, name, &digest, &folder, Some(&state)).expect("resumed download");
+        let heads = server.join().unwrap();
+        assert_eq!(heads.len(), 2);
+        assert_eq!(fs::read(&destination).unwrap(), content);
+        assert!(!folder.join(format!("{name}.part")).exists());
+        assert!(!folder.join(format!("{name}.part.json")).exists());
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.get("phase").and_then(Value::as_str), Some("complete"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discards_partial_for_other_version_and_restarts_without_range() {
+        let content: Vec<u8> = (0..72u8).map(|i| i.wrapping_mul(11)).collect();
+        let digest = sha256_hex(&content);
+        let dir = temp_update_dir("other-version");
+        let folder = dir.join("downloads");
+        let name = "KumoRoute-win-x64-setup.exe";
+        let expected_content = content.clone();
+        let (base, server) = spawn_test_server(1, move |head, _| {
+            let lower = head.to_ascii_lowercase();
+            assert!(!lower.contains("range:"), "stale partial must not be resumed: {head}");
+            raw_response(
+                "200 OK",
+                &[
+                    ("Content-Length", expected_content.len().to_string()),
+                    ("ETag", "\"new\"".to_string()),
+                ],
+                &expected_content,
+            )
+        });
+        fs::create_dir_all(&folder).unwrap();
+        let url = format!("{base}/{name}");
+        fs::write(folder.join(format!("{name}.part")), b"stale-partial-bytes").unwrap();
+        fs::write(
+            folder.join(format!("{name}.part.json")),
+            partial_meta(&"0".repeat(64), &url, "\"old\""),
+        )
+        .unwrap();
+        let destination = download_update_into(&url, name, &digest, &folder, None).expect("fresh download");
+        let heads = server.join().unwrap();
+        assert_eq!(heads.len(), 1);
+        assert_eq!(fs::read(&destination).unwrap(), content);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restarts_from_zero_when_server_ignores_range() {
+        let content: Vec<u8> = (0..80u8).map(|i| i.wrapping_mul(5)).collect();
+        let digest = sha256_hex(&content);
+        let dir = temp_update_dir("ignore-range");
+        let folder = dir.join("downloads");
+        let name = "KumoRoute-win-x64-setup.exe";
+        let expected_content = content.clone();
+        let (base, server) = spawn_test_server(1, move |head, _| {
+            assert!(head.to_ascii_lowercase().contains("range: bytes=12-"), "expected range: {head}");
+            raw_response(
+                "200 OK",
+                &[("Content-Length", expected_content.len().to_string())],
+                &expected_content,
+            )
+        });
+        fs::create_dir_all(&folder).unwrap();
+        let url = format!("{base}/{name}");
+        fs::write(folder.join(format!("{name}.part")), &content[..12]).unwrap();
+        fs::write(folder.join(format!("{name}.part.json")), partial_meta(&digest, &url, "")).unwrap();
+        let destination = download_update_into(&url, name, &digest, &folder, None).expect("full redownload");
+        let heads = server.join().unwrap();
+        assert_eq!(heads.len(), 1);
+        assert_eq!(fs::read(&destination).unwrap(), content);
+        assert!(!folder.join(format!("{name}.part")).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn completes_existing_full_partial_on_http_416() {
+        let content: Vec<u8> = (0..40u8).map(|i| i.wrapping_mul(9)).collect();
+        let digest = sha256_hex(&content);
+        let dir = temp_update_dir("416");
+        let folder = dir.join("downloads");
+        let name = "KumoRoute-win-x64-setup.exe";
+        let (base, server) = spawn_test_server(1, move |head, _| {
+            assert!(head.to_ascii_lowercase().contains("range: bytes=40-"), "expected range: {head}");
+            raw_response(
+                "416 Range Not Satisfiable",
+                &[("Content-Range", "bytes */40".to_string()), ("Content-Length", "0".to_string())],
+                &[],
+            )
+        });
+        fs::create_dir_all(&folder).unwrap();
+        let url = format!("{base}/{name}");
+        fs::write(folder.join(format!("{name}.part")), &content).unwrap();
+        fs::write(folder.join(format!("{name}.part.json")), partial_meta(&digest, &url, "")).unwrap();
+        let destination = download_update_into(&url, name, &digest, &folder, None).expect("complete from partial");
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(fs::read(&destination).unwrap(), content);
+        assert!(!folder.join(format!("{name}.part")).exists());
+        assert!(!folder.join(format!("{name}.part.json")).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clears_partial_when_checksum_fails() {
+        let content: Vec<u8> = (0..48u8).map(|i| i.wrapping_mul(13)).collect();
+        let wrong_digest = sha256_hex(b"some-other-file");
+        let dir = temp_update_dir("sha-mismatch");
+        let folder = dir.join("downloads");
+        let name = "KumoRoute-win-x64-setup.exe";
+        let expected_content = content.clone();
+        let (base, server) = spawn_test_server(2, move |_head, _| {
+            raw_response(
+                "200 OK",
+                &[("Content-Length", expected_content.len().to_string())],
+                &expected_content,
+            )
+        });
+        let url = format!("{base}/{name}");
+        let result = download_update_into(&url, name, &wrong_digest, &folder, None);
+        assert!(result.is_err());
+        let heads = server.join().unwrap();
+        assert_eq!(heads.len(), 2);
+        assert!(!folder.join(format!("{name}.part")).exists());
+        assert!(!folder.join(format!("{name}.part.json")).exists());
+        let _ = fs::remove_dir_all(dir);
     }
 }

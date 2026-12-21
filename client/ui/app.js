@@ -315,7 +315,7 @@ function setUpdateProgressUi(status = {}) {
   const percent = Math.max(0, Math.min(100, Number(status.percent) || 0));
   const received = Number(status.received) || 0;
   const total = Number(status.total) || 0;
-  const label = phase === "verifying" ? "驗證更新檔…" : phase === "complete" ? "下載完成" : phase === "error" ? "更新失敗" : phase === "cancelled" ? "已取消" : "下載中…";
+  const label = phase === "verifying" ? "驗證更新檔…" : phase === "complete" ? "下載完成" : phase === "error" ? "更新失敗" : phase === "cancelled" ? "已取消" : status.resumed ? "續傳中…" : "下載中…";
   const bytes = total ? `${fmtBytes(received)} / ${fmtBytes(total)}` : "";
   const fields = [
     ["#update-progress", "#update-progress-bar", "#update-progress-text", "#update-progress-bytes"],
@@ -380,8 +380,11 @@ async function downloadAndInstallUpdate() {
       setUpdateProgressUi(result);
       if (!result.active && result.phase === "complete") break;
       if (!result.active && (result.phase === "error" || result.phase === "cancelled")) {
-        if (result.phase === "cancelled") toast("更新下載已取消", "ok");
-        else toast(result.error || "下載更新失敗", "error");
+        const keepHint = Number(result.received) > 0 && Number(result.total) > Number(result.received)
+          ? "（已保留進度，下次會自動續傳）"
+          : "";
+        if (result.phase === "cancelled") toast("更新下載已取消" + keepHint, "ok");
+        else toast((result.error || "下載更新失敗") + keepHint, "error");
         return;
       }
     }
@@ -855,7 +858,7 @@ const demoCfg = {
   mixed_port: 7890,
   controller_port: 9090,
   core_version: "v1.19.33",
-  app_version: "0.8.12",
+  app_version: "0.8.13",
   data_dir: "C:\\Users\\…\\AppData\\Roaming\\KumoRoute",
   test_url: "https://cp.cloudflare.com/generate_204",
   profiles: [
@@ -1045,14 +1048,14 @@ async function demoApi(fn, ...args) {
       return { ok: true, proxy: "已還原為接管前的設定", vpn_disconnected: ["範例 VPN"], dns_flushed: true, core_reloaded: true, warnings: [] };
     case "install_update": return { ok: true, path: "C:\\Users\\…\\Downloads\\" + String(args[1] || "KumoRoute-update.exe") };
     case "start_update_download":
-      demoCfg.updateDownload = { active: true, phase: "downloading", received: 0, total: 30442200, percent: 0, path: null, error: null };
+      demoCfg.updateDownload = { active: true, phase: "downloading", received: 0, total: 30442200, percent: 0, path: null, error: null, resumed: false };
       return { ok: true, started: true, status: { ...demoCfg.updateDownload } };
     case "update_download_status": {
-      let status = demoCfg.updateDownload || { active: false, phase: "idle", received: 0, total: 0, percent: 0, path: null, error: null };
+      let status = demoCfg.updateDownload || { active: false, phase: "idle", received: 0, total: 0, percent: 0, path: null, error: null, resumed: false };
       if (status.active) {
         status = { ...status, received: Math.min(status.total, status.received + 1900000) };
         status.percent = Math.round((status.received / status.total) * 100);
-        if (status.received >= status.total) status = { active: false, phase: "complete", percent: 100, received: status.total, total: status.total, path: "C:\\Users\\…\\Downloads\\KumoRoute-update.zip", error: null };
+        if (status.received >= status.total) status = { active: false, phase: "complete", percent: 100, received: status.total, total: status.total, path: "C:\\Users\\…\\Downloads\\KumoRoute-update.zip", error: null, resumed: status.resumed };
         demoCfg.updateDownload = status;
       }
       return { ok: true, status: { ...status } };

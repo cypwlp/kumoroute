@@ -1,8 +1,11 @@
+import hashlib
 import importlib.util
 import io
 import json
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -16,11 +19,11 @@ class UpdateAssetTests(unittest.TestCase):
     def _release(self):
         return {
             "assets": [
-                {"name": "KumoRoute-win-x64-setup.exe", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-win-x64-setup.exe", "size": 23_000_000},
-                {"name": "KumoRoute-win-x64.zip", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-win-x64.zip", "size": 30_000_000},
-                {"name": "KumoRoute-macos-universal.dmg", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-macos-universal.dmg", "size": 54_000_000},
-                {"name": "KumoRoute-linux-x86_64.AppImage", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-linux-x86_64.AppImage", "size": 108_000_000},
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/SHA256SUMS.txt", "size": 600},
+                {"name": "KumoRoute-win-x64-setup.exe", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/KumoRoute-win-x64-setup.exe", "size": 23_000_000},
+                {"name": "KumoRoute-win-x64.zip", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/KumoRoute-win-x64.zip", "size": 30_000_000},
+                {"name": "KumoRoute-macos-universal.dmg", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/KumoRoute-macos-universal.dmg", "size": 54_000_000},
+                {"name": "KumoRoute-linux-x86_64.AppImage", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/KumoRoute-linux-x86_64.AppImage", "size": 108_000_000},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/SHA256SUMS.txt", "size": 600},
             ]
         }
 
@@ -44,7 +47,7 @@ class UpdateAssetTests(unittest.TestCase):
     def test_checksum_parser_and_url_validation(self):
         digest = "a" * 64
         self.assertEqual(app.parse_sha256sums(f"{digest}  KumoRoute-win-x64-setup.exe\n", "KumoRoute-win-x64-setup.exe"), digest)
-        self.assertTrue(app.safe_update_url("https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/file.exe"))
+        self.assertTrue(app.safe_update_url("https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/file.exe"))
         self.assertFalse(app.safe_update_url("https://evil.example/file.exe"))
         self.assertFalse(app.safe_update_url("http://github.com/file.exe"))
         self.assertTrue(app.safe_update_url("http://kumoroute.cypilu.cloud/downloads/KumoRoute-win-x64-setup.exe"))
@@ -87,7 +90,7 @@ class UpdateAssetTests(unittest.TestCase):
                  mock.patch.object(api, "_create_update_backup", return_value={"ok": True}), \
                  mock.patch.object(app.subprocess, "Popen") as popen, \
                  mock.patch.object(app.threading, "Thread") as thread:
-                result = api.run_update_installer(str(installer), "0.8.12")
+                result = api.run_update_installer(str(installer), "0.8.13")
         self.assertTrue(result["ok"], result)
         popen.assert_called_once()
         args = popen.call_args.args[0]
@@ -145,6 +148,145 @@ class UpdateAssetTests(unittest.TestCase):
             self.assertTrue((root / "data" / "updates" / "previous" / "KumoRoute.exe").is_file())
             self.assertTrue(info["backup_available"])
             self.assertTrue(info["failed"])
+
+
+class UpdateResumeTests(unittest.TestCase):
+    NAME = "KumoRoute-win-x64-setup.exe"
+
+    def test_content_range_parsers(self):
+        self.assertEqual(app.parse_content_range("bytes 5-99/100"), (5, 100))
+        self.assertEqual(app.parse_content_range("bytes 0-9/*"), (0, None))
+        self.assertIsNone(app.parse_content_range("items 0-9/10"))
+        self.assertEqual(app.parse_unsatisfied_range_total("bytes */100"), 100)
+        self.assertIsNone(app.parse_unsatisfied_range_total("bytes 0-1/100"))
+
+    def _serve(self, asset_handler):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                asset_handler(self)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        return server, thread, base
+
+    def test_perform_update_download_resumes_interrupted_partial(self):
+        content = bytes((i * 7 + 1) % 256 for i in range(96))
+        digest = hashlib.sha256(content).hexdigest()
+        requests_seen = []
+
+        def asset_handler(handler):
+            if handler.path.endswith("SHA256SUMS.txt"):
+                body = f"{digest}  {self.NAME}\n".encode()
+                handler.send_response(200)
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
+                return
+            headers = {key.lower(): value for key, value in handler.headers.items()}
+            requests_seen.append(headers)
+            if len(requests_seen) == 1:
+                handler.send_response(200)
+                handler.send_header("Content-Length", str(len(content)))
+                handler.send_header("ETag", '"v1"')
+                handler.end_headers()
+                handler.wfile.write(content[:20])
+                handler.wfile.flush()
+                handler.close_connection = True
+                return
+            body = content[20:]
+            handler.send_response(206)
+            handler.send_header("Content-Range", f"bytes 20-{len(content) - 1}/{len(content)}")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.send_header("ETag", '"v1"')
+            handler.end_headers()
+            handler.wfile.write(body)
+
+        server, thread, base = self._serve(asset_handler)
+        url = f"{base}/{self.NAME}"
+        checksum_url = f"{base}/SHA256SUMS.txt"
+        opener = app.urllib.request.build_opener(app.urllib.request.ProxyHandler({}))
+        events = []
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                downloads = root / "Downloads"
+                downloads.mkdir()
+                api = app.Api.__new__(app.Api)
+                with mock.patch.object(app.Path, "home", return_value=root), \
+                     mock.patch.object(app.platform, "system", return_value="Windows"), \
+                     mock.patch.object(app, "safe_update_url", return_value=True), \
+                     mock.patch.object(app.urllib.request, "urlopen", side_effect=lambda req, timeout=30: opener.open(req, timeout=timeout)):
+                    with self.assertRaises(ValueError):
+                        api._perform_update_download(url, self.NAME, checksum_url, progress=lambda *args: events.append(args))
+                    partial = downloads / f"{self.NAME}.part"
+                    self.assertEqual(partial.stat().st_size, 20)
+                    self.assertTrue((downloads / f"{self.NAME}.part.json").is_file())
+                    destination = api._perform_update_download(url, self.NAME, checksum_url, progress=lambda *args: events.append(args))
+                self.assertEqual(destination.read_bytes(), content)
+                self.assertFalse((downloads / f"{self.NAME}.part").exists())
+                self.assertFalse((downloads / f"{self.NAME}.part.json").exists())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        self.assertEqual(len(requests_seen), 2)
+        self.assertIn("bytes=20-", requests_seen[1].get("range", ""))
+        self.assertEqual(requests_seen[1].get("if-range"), '"v1"')
+        self.assertTrue(any(len(event) >= 4 and event[2] == "downloading" and event[3] is True for event in events))
+
+    def test_perform_update_download_restarts_when_server_ignores_range(self):
+        content = bytes((i * 5 + 3) % 256 for i in range(80))
+        digest = hashlib.sha256(content).hexdigest()
+        requests_seen = []
+
+        def asset_handler(handler):
+            if handler.path.endswith("SHA256SUMS.txt"):
+                body = f"{digest}  {self.NAME}\n".encode()
+                handler.send_response(200)
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
+                return
+            requests_seen.append({key.lower(): value for key, value in handler.headers.items()})
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(content)))
+            handler.end_headers()
+            handler.wfile.write(content)
+
+        server, thread, base = self._serve(asset_handler)
+        url = f"{base}/{self.NAME}"
+        checksum_url = f"{base}/SHA256SUMS.txt"
+        opener = app.urllib.request.build_opener(app.urllib.request.ProxyHandler({}))
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                downloads = root / "Downloads"
+                downloads.mkdir()
+                (downloads / f"{self.NAME}.part").write_bytes(content[:12])
+                (downloads / f"{self.NAME}.part.json").write_text(json.dumps({
+                    "sha256": digest, "url": url, "etag": "", "last_modified": "",
+                }), "utf-8")
+                api = app.Api.__new__(app.Api)
+                with mock.patch.object(app.Path, "home", return_value=root), \
+                     mock.patch.object(app.platform, "system", return_value="Windows"), \
+                     mock.patch.object(app, "safe_update_url", return_value=True), \
+                     mock.patch.object(app.urllib.request, "urlopen", side_effect=lambda req, timeout=30: opener.open(req, timeout=timeout)):
+                    destination = api._perform_update_download(url, self.NAME, checksum_url)
+                self.assertEqual(destination.read_bytes(), content)
+                self.assertFalse((downloads / f"{self.NAME}.part").exists())
+                self.assertFalse((downloads / f"{self.NAME}.part.json").exists())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        self.assertEqual(len(requests_seen), 1)
+        self.assertIn("bytes=12-", requests_seen[0].get("range", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
