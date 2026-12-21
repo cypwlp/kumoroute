@@ -45,6 +45,12 @@ let proxySearch = "";
 let proxyFilter = "all";
 let logSearch = "";
 let logOnlyProblems = false;
+const LOG_PROBLEM_RE = /error|fail|warn|失敗|錯誤|逾時|超时/i;
+const LOG_ERROR_RE = /error|fail|失敗|錯誤|逾時|超时/i;
+const LOG_WARN_RE = /warn/i;
+let cachedLogLines = null;
+let lastLogHtml = null;
+let lastStatsHeavyRender = 0;
 let proxyNodeLimit = 240;
 let proxyStrategies = loadProxyStrategies();
 let proxyFixedNodes = loadProxyFixedNodes();
@@ -54,13 +60,31 @@ let clearStatsPending = false;
 let clearStatsTimer = null;
 let vpnData = null;
 let vpnRefreshing = false;
+let vpnRefreshQueued = false;
+let vpnPending = new Map();
+let vpnCredSubmitting = false;
 let vpnAdvancedBusy = false;
 let vpnRefreshTimer = null;
 let pendingVpnCredential = null;
 let pendingVpnProfile = null;
 let networkModeBusy = false;
+let lastHiddenLiveTick = 0;
+let lastHiddenStateSync = 0;
+let stateRefreshSeq = 0;
+let lastStateSignature = "";
+let liveBusy = false;
+let groupsBusy = false;
+let logsBusy = false;
 
 /* ---------- helpers ---------- */
+
+function setText(selector, value) {
+  const el = $(selector);
+  if (!el) return;
+  const text = String(value);
+  const translated = window.KumoI18n ? window.KumoI18n.translate(text) : text;
+  if (el.textContent !== translated && el.textContent !== text) el.textContent = text;
+}
 
 function fmtBytes(n, perSec) {
   n = Number(n) || 0;
@@ -100,7 +124,7 @@ function saveProxyStrategy() {
 }
 
 function loadPreferences() {
-  const defaults = { autoUpdateCheck: true, lastUpdateCheck: 0, lastUpdatePromptVersion: "", theme: "system", fontSize: "normal", language: "system" };
+  const defaults = { autoUpdateCheck: true, lastUpdateCheck: 0, lastUpdateAttempt: 0, lastUpdatePromptVersion: "", theme: "system", fontSize: "normal", language: "system" };
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return defaults;
@@ -108,6 +132,7 @@ function loadPreferences() {
     return {
       autoUpdateCheck: parsed.autoUpdateCheck !== false,
       lastUpdateCheck: Number(parsed.lastUpdateCheck || 0),
+      lastUpdateAttempt: Number(parsed.lastUpdateAttempt || 0),
       lastUpdatePromptVersion: typeof parsed.lastUpdatePromptVersion === "string" ? parsed.lastUpdatePromptVersion : "",
       theme: ["system", "dark", "light", "contrast"].includes(parsed.theme) ? parsed.theme : "system",
       fontSize: ["small", "normal", "large"].includes(parsed.fontSize) ? parsed.fontSize : "normal",
@@ -409,6 +434,9 @@ async function checkForUpdates(manual = true) {
   }
   const btn = $("#btn-check-update");
   if (btn) { btn.disabled = true; btn.textContent = "檢查中…"; }
+  // Record the attempt up front so failed/offline checks back off for 6 hours too.
+  prefs.lastUpdateAttempt = Date.now();
+  savePreferences();
   try {
     const res = await api("check_update");
     if (res && res.ok) {
@@ -434,8 +462,11 @@ async function checkForUpdates(manual = true) {
 function initUpdateChecker() {
   renderUpdateUi();
   refreshUpdateState();
-  if (prefs.autoUpdateCheck && Date.now() - Number(prefs.lastUpdateCheck || 0) > 6 * 3600 * 1000) {
-    checkForUpdates(false);
+  const recentAttempt = () => Math.max(Number(prefs.lastUpdateCheck || 0), Number(prefs.lastUpdateAttempt || 0));
+  if (prefs.autoUpdateCheck && Date.now() - recentAttempt() > 6 * 3600 * 1000) {
+    window.setTimeout(() => {
+      if (prefs.autoUpdateCheck && Date.now() - recentAttempt() > 6 * 3600 * 1000) checkForUpdates(false);
+    }, 8000);
   }
 }
 
@@ -568,12 +599,12 @@ function fmtDuration(totalSeconds) {
   return `${s} 秒`;
 }
 
-function addEvent(type, title, detail = "") {
+function addEvent(type, title, detail = "", silent = false) {
   const item = { t: new Date().toISOString(), type, title, detail };
   usageData.events.push(item);
   if (usageData.events.length > MAX_EVENTS) usageData.events.splice(0, usageData.events.length - MAX_EVENTS);
   statsDirty = true;
-  if (page === "stats") renderStatsPage();
+  if (page === "stats" && !silent) renderStatsPage();
 }
 
 function flushSystemProxyUptime() {
@@ -589,7 +620,7 @@ function currentSystemProxySeconds() {
   return Number(usageData.systemProxySeconds || 0) + (lastSeenSysProxy && proxyOnSince ? (Date.now() - proxyOnSince) / 1000 : 0);
 }
 
-function trackRuntimeTransitions(s) {
+function trackRuntimeTransitions(s, silent = false) {
   const now = Date.now();
   const running = !!s.running;
   if (lastSeenCoreRunning === null) {
@@ -597,16 +628,16 @@ function trackRuntimeTransitions(s) {
     if (running) {
       usageData.core.starts += 1;
       usageData.core.lastStartedAt = new Date().toISOString();
-      addEvent("core", "核心已啟動", s.core_version ? "mihomo " + s.core_version : "");
+      addEvent("core", "核心已啟動", s.core_version ? "mihomo " + s.core_version : "", silent);
     }
   } else if (running !== lastSeenCoreRunning) {
     if (running) {
       usageData.core.starts += 1;
       usageData.core.restarts += 1;
       usageData.core.lastStartedAt = new Date().toISOString();
-      addEvent("core", "核心已重新啟動", s.core_version ? "mihomo " + s.core_version : "");
+      addEvent("core", "核心已重新啟動", s.core_version ? "mihomo " + s.core_version : "", silent);
     } else {
-      addEvent("core", "核心已停止", "");
+      addEvent("core", "核心已停止", "", silent);
     }
     lastSeenCoreRunning = running;
   }
@@ -621,7 +652,7 @@ function trackRuntimeTransitions(s) {
     }
     proxyOnSince = proxyOn ? now : null;
     lastSeenSysProxy = proxyOn;
-    addEvent("proxy", proxyOn ? "系統代理已開啟" : "系統代理已關閉", "");
+    addEvent("proxy", proxyOn ? "系統代理已開啟" : "系統代理已關閉", "", silent);
   }
 }
 
@@ -769,15 +800,39 @@ const TAURI_SIG = {
   vpn_delete: ["name"],
 };
 
-async function api(fn, ...args) {
-  if (demo) return demoApi(fn, ...args);
-  if (window.__TAURI__ && window.__TAURI__.core) {
-    const names = TAURI_SIG[fn] || [];
-    const payload = {};
-    names.forEach((n, i) => (payload[n] = args[i]));
-    return await window.__TAURI__.core.invoke(fn, payload);
+const SINGLE_FLIGHT_METHODS = new Set([
+  "get_state",
+  "get_live",
+  "get_proxy_groups",
+  "detect_egress",
+  "vpn_list",
+  "get_update_state",
+  "get_logs",
+]);
+const apiInFlight = new Map();
+
+function api(fn, ...args) {
+  const key = SINGLE_FLIGHT_METHODS.has(fn) ? fn + "\0" + JSON.stringify(args) : null;
+  if (key) {
+    const pending = apiInFlight.get(key);
+    if (pending) return pending;
   }
-  return await window.pywebview.api[fn](...args);
+  const call = demo ? demoApi(fn, ...args) : (async () => {
+    if (window.__TAURI__ && window.__TAURI__.core) {
+      const names = TAURI_SIG[fn] || [];
+      const payload = {};
+      names.forEach((n, i) => (payload[n] = args[i]));
+      return await window.__TAURI__.core.invoke(fn, payload);
+    }
+    return await window.pywebview.api[fn](...args);
+  })();
+  if (key) {
+    apiInFlight.set(key, call);
+    call.finally(() => {
+      if (apiInFlight.get(key) === call) apiInFlight.delete(key);
+    }).catch(() => {});
+  }
+  return call;
 }
 
 /* ---------- demo mode ---------- */
@@ -800,7 +855,7 @@ const demoCfg = {
   mixed_port: 7890,
   controller_port: 9090,
   core_version: "v1.19.33",
-  app_version: "0.8.11",
+  app_version: "0.8.12",
   data_dir: "C:\\Users\\…\\AppData\\Roaming\\KumoRoute",
   test_url: "https://cp.cloudflare.com/generate_204",
   profiles: [
@@ -1016,13 +1071,39 @@ async function demoApi(fn, ...args) {
 
 /* ---------- state / render ---------- */
 
-async function refreshState() {
+function stateSignature(s) {
+  return JSON.stringify({
+    running: s.running,
+    sys_proxy: s.sys_proxy,
+    mode: s.mode,
+    network_mode: s.network_mode,
+    mixed_port: s.mixed_port,
+    controller_port: s.controller_port,
+    active_profile_id: s.active_profile && s.active_profile.id,
+    active_profile_updated_at: s.active_profile && s.active_profile.updated_at,
+    profiles_length: s.profiles ? s.profiles.length : 0,
+    subscription_update_hours: s.subscription_update_hours,
+    last_subscription_update: s.last_subscription_update,
+    core_version: s.core_version,
+    proxy_recovery: s.proxy_recovery || null,
+  });
+}
+
+async function refreshState(silent = false) {
+  const seq = ++stateRefreshSeq;
   try {
     const s = demo ? demoState() : await api("get_state");
     if (!s) return;
+    // Any slower, older snapshot must never overwrite a newer refresh request.
+    if (seq !== stateRefreshSeq) return;
     state = s;
-    trackRuntimeTransitions(s);
-    renderAll();
+    trackRuntimeTransitions(s, silent);
+    if (silent) return;
+    const sig = stateSignature(s);
+    if (sig !== lastStateSignature) {
+      renderAll();
+      lastStateSignature = sig;
+    }
     checkUsageLimits();
   } catch (e) {
     console.error(e);
@@ -1091,7 +1172,8 @@ async function reconcileNetwork(silent) {
       if (!silent) toast(tr("已重新對賬接管方式"), "ok");
     }
     await refreshState();
-    await refreshEgress(true);
+    if (res && res.changed) await refreshEgress(true);
+    else window.setTimeout(() => { refreshEgress(true).catch(() => {}); }, 600);
     return res;
   } catch (e) {
     if (!silent) toast(String(e), "error");
@@ -1149,7 +1231,7 @@ function renderAll() {
 
   renderProfiles();
   if (!state.running) { setSpeeds(0, 0, 0); }
-  if (page === "vpn") renderVpnPage();
+  if (page === "vpn") renderVpnWarning();
   renderNetworkMode();
 }
 
@@ -1164,15 +1246,13 @@ function renderProfiles() {
       ? `上次自動更新：${formatEventTime(state.last_subscription_update)}`
       : "尚未執行自動更新。";
   }
-  if (!state || !state.profiles.length) {
-    box.innerHTML = '<div class="empty">尚無配置</div>';
-    return;
-  }
-  box.innerHTML = state.profiles.map((p) => {
-    const active = state.active_profile && p.id === state.active_profile.id;
-    const kind = p.kind === "remote" ? "遠端訂閱" : p.kind === "builtin" ? "內建" : "本機 YAML";
-    const isPending = pendingDelete.id === p.id;
-    return `
+  const html = !state || !state.profiles.length
+    ? '<div class="empty">尚無配置</div>'
+    : state.profiles.map((p) => {
+        const active = state.active_profile && p.id === state.active_profile.id;
+        const kind = p.kind === "remote" ? "遠端訂閱" : p.kind === "builtin" ? "內建" : "本機 YAML";
+        const isPending = pendingDelete.id === p.id;
+        return `
     <div class="profile-row${active ? " active" : ""}" data-id="${esc(p.id)}">
       <div class="profile-info">
         <div class="name"><span data-no-i18n>${esc(p.name)}</span> ${active ? '<span class="badge-active">使用中</span>' : ""}</div>
@@ -1184,14 +1264,21 @@ function renderProfiles() {
         ${p.kind !== "builtin" ? `<button class="btn ghost small ${isPending ? "danger" : ""}" data-act="delete">${isPending ? "確認刪除？" : "刪除"}</button>` : ""}
       </div>
     </div>`;
-  }).join("");
+      }).join("");
+  // The 5 s state poll calls renderAll(); rebuilding this list on every tick
+  // resets hover/focus and thrashes the DOM even when nothing changed.
+  if (html !== lastProfilesHtml || box.innerHTML !== html) {
+    lastProfilesHtml = html;
+    box.innerHTML = html;
+  }
 }
+let lastProfilesHtml = "";
 
 async function updateSubscriptionsNow(manual = true) {
   const btn = $("#btn-update-all-subscriptions");
   if (btn) { btn.disabled = true; btn.textContent = "更新中…"; }
   try {
-    const res = demo ? await demoApi("subscription_auto_update", true) : await api("subscription_auto_update", true);
+    const res = demo ? await demoApi("subscription_auto_update", !!manual) : await api("subscription_auto_update", !!manual);
     if (!res || !res.ok) {
       toast((res && res.error) || "更新訂閱失敗", "error");
       return;
@@ -1218,9 +1305,9 @@ function initSubscriptionAutoUpdate() {
 /* ---------- live traffic ---------- */
 
 function setSpeeds(down, up, count) {
-  $("#sp-down").textContent = fmtBytes(down, true);
-  $("#sp-up").textContent = fmtBytes(up, true);
-  $("#sp-count").textContent = String(count);
+  setText("#sp-down", fmtBytes(down, true));
+  setText("#sp-up", fmtBytes(up, true));
+  setText("#sp-count", String(count));
   sparkDown.push(down); sparkUp.push(up);
   if (sparkDown.length > 60) sparkDown.shift();
   if (sparkUp.length > 60) sparkUp.shift();
@@ -1228,43 +1315,69 @@ function setSpeeds(down, up, count) {
 }
 
 async function tickLive() {
-  if (!state) return;
-  if (!state.running) {
-    prevTotals = null;
-    setSpeeds(0, 0, 0);
-    if (page === "stats") renderStatsPage();
-    return;
-  }
+  if (liveBusy) return;
+  liveBusy = true;
   try {
-    const live = demo ? demoLive() : await api("get_live");
-    if (!live || !live.running) {
+    const hidden = !!document.hidden;
+    if (hidden) {
+      const nowMs = Date.now();
+      if (nowMs - lastHiddenLiveTick < 4000) return;
+      lastHiddenLiveTick = nowMs;
+      // Keep runtime transition tracking alive while hidden without repainting UI.
+      if (nowMs - lastHiddenStateSync >= 20_000) {
+        lastHiddenStateSync = nowMs;
+        refreshState(true);
+      }
+    }
+    if (!state) return;
+    if (!state.running) {
       prevTotals = null;
-      setSpeeds(0, 0, 0);
-      if (page === "stats") renderStatsPage();
+      if (!hidden) {
+        setSpeeds(0, 0, 0);
+        if (page === "stats") renderStatsPage(false);
+      }
       return;
     }
-    const now = performance.now() / 1000;
-    const count = Number(live.count) || 0;
-    peakConnections = Math.max(peakConnections, count);
-    if (prevTotals && now - prevTotals.t > 0.2) {
-      const dt = now - prevTotals.t;
-      const downDelta = Math.max(0, live.down_total - prevTotals.down);
-      const upDelta = Math.max(0, live.up_total - prevTotals.up);
-      const down = downDelta / dt;
-      const up = upDelta / dt;
-      peakDownSpeed = Math.max(peakDownSpeed, down);
-      peakUpSpeed = Math.max(peakUpSpeed, up);
-      addUsage(downDelta, upDelta);
-      setSpeeds(down, up, count);
-      if (downDelta || upDelta) checkUsageLimits();
-    }
-    recordConnections(live.connections || []);
-    prevTotals = { t: now, down: live.down_total, up: live.up_total };
-    $("#sp-down-total").textContent = fmtBytes(live.down_total);
-    $("#sp-up-total").textContent = fmtBytes(live.up_total);
-    if (statsDirty && Date.now() - lastStatsSave > 5000) saveUsageData();
-    if (page === "stats") renderStatsPage();
-  } catch (e) { /* ignore */ }
+    try {
+      const live = demo ? demoLive() : await api("get_live");
+      if (!live || !live.running) {
+        prevTotals = null;
+        if (!hidden) {
+          setSpeeds(0, 0, 0);
+          if (page === "stats") renderStatsPage(false);
+        }
+        return;
+      }
+      const now = performance.now() / 1000;
+      const count = Number(live.count) || 0;
+      peakConnections = Math.max(peakConnections, count);
+      let down = 0;
+      let up = 0;
+      if (prevTotals && now - prevTotals.t > 0.2) {
+        const dt = now - prevTotals.t;
+        const downDelta = Math.max(0, live.down_total - prevTotals.down);
+        const upDelta = Math.max(0, live.up_total - prevTotals.up);
+        down = downDelta / dt;
+        up = upDelta / dt;
+        peakDownSpeed = Math.max(peakDownSpeed, down);
+        peakUpSpeed = Math.max(peakUpSpeed, up);
+        addUsage(downDelta, upDelta);
+        if (!hidden) {
+          setSpeeds(down, up, count);
+          if (downDelta || upDelta) checkUsageLimits();
+        }
+      }
+      recordConnections(live.connections || []);
+      prevTotals = { t: now, down: live.down_total, up: live.up_total };
+      if (statsDirty && Date.now() - lastStatsSave > 5000) saveUsageData();
+      if (hidden) return;
+      setText("#sp-down-total", fmtBytes(live.down_total));
+      setText("#sp-up-total", fmtBytes(live.up_total));
+      if (page === "stats") renderStatsPage(false);
+    } catch (e) { /* ignore */ }
+  } finally {
+    liveBusy = false;
+  }
 }
 
 function drawSpark() {
@@ -1438,7 +1551,6 @@ function bumpAttr(bucket, key, down, up, count = 0) {
   item.up += Math.max(0, Number(up) || 0);
   item.count += Math.max(0, Number(count) || 0);
   bucket[key] = item;
-  pruneAttrBucket(bucket);
 }
 
 function cleanHost(value) {
@@ -1499,6 +1611,11 @@ function recordConnections(connections) {
     }
     next.set(id, { down, up });
   });
+  const attribution = usageData.attribution;
+  if (attribution) {
+    [attribution.profiles, attribution.groups, attribution.nodes, attribution.domains, attribution.rules]
+      .forEach((bucket) => { if (bucket) pruneAttrBucket(bucket); });
+  }
   connectionSnapshots = next;
 }
 
@@ -1739,33 +1856,43 @@ function renderEventList() {
     : '<div class="attr-empty">尚無事件紀錄</div>';
 }
 
-function renderStatsPage() {
+function renderStatsPage(force = true) {
   if (!$("#stats-today-total")) return;
   const days = recentDays(30);
   const today = days[days.length - 1] || { down: 0, up: 0 };
   const totalDown = days.reduce((sum, d) => sum + d.down, 0);
   const totalUp = days.reduce((sum, d) => sum + d.up, 0);
-  $("#stats-today-total").textContent = fmtBytes(today.down + today.up);
-  $("#stats-today-down").textContent = fmtBytes(today.down);
-  $("#stats-today-up").textContent = fmtBytes(today.up);
-  $("#stats-session-time").textContent = fmtDuration((Date.now() - sessionStartedAt) / 1000);
-  $("#stats-peak-conn").textContent = String(peakConnections);
-  $("#stats-peak-speed").textContent = fmtBytes(peakDownSpeed, true);
-  $("#stats-peak-speed-sub").textContent = `上傳峰值 ${fmtBytes(peakUpSpeed, true)}`;
-  $("#stats-total-down").textContent = fmtBytes(totalDown);
-  $("#stats-total-up").textContent = fmtBytes(totalUp);
-  $("#stats-total-sum").textContent = fmtBytes(totalDown + totalUp);
-  $("#core-starts").textContent = `${usageData.core.starts || 0} 次`;
-  $("#core-restarts").textContent = `${usageData.core.restarts || 0} 次`;
-  $("#core-last-start").textContent = usageData.core.lastStartedAt ? formatEventTime(usageData.core.lastStartedAt) : "—";
-  $("#proxy-uptime").textContent = fmtDuration(currentSystemProxySeconds());
-  if (document.activeElement !== $("#limit-daily")) {
-    $("#limit-daily").value = usageData.limits.daily > 0 ? (usageData.limits.daily / 1073741824).toFixed(2) : "0";
+  setText("#stats-today-total", fmtBytes(today.down + today.up));
+  setText("#stats-today-down", fmtBytes(today.down));
+  setText("#stats-today-up", fmtBytes(today.up));
+  setText("#stats-session-time", fmtDuration((Date.now() - sessionStartedAt) / 1000));
+  setText("#stats-peak-conn", String(peakConnections));
+  setText("#stats-peak-speed", fmtBytes(peakDownSpeed, true));
+  setText("#stats-peak-speed-sub", `上傳峰值 ${fmtBytes(peakUpSpeed, true)}`);
+  setText("#stats-total-down", fmtBytes(totalDown));
+  setText("#stats-total-up", fmtBytes(totalUp));
+  setText("#stats-total-sum", fmtBytes(totalDown + totalUp));
+  setText("#core-starts", `${usageData.core.starts || 0} 次`);
+  setText("#core-restarts", `${usageData.core.restarts || 0} 次`);
+  setText("#core-last-start", usageData.core.lastStartedAt ? formatEventTime(usageData.core.lastStartedAt) : "—");
+  setText("#proxy-uptime", fmtDuration(currentSystemProxySeconds()));
+  const dailyInput = $("#limit-daily");
+  if (document.activeElement !== dailyInput) {
+    const value = usageData.limits.daily > 0 ? (usageData.limits.daily / 1073741824).toFixed(2) : "0";
+    if (dailyInput.value !== value) dailyInput.value = value;
   }
-  if (document.activeElement !== $("#limit-weekly")) {
-    $("#limit-weekly").value = usageData.limits.weekly > 0 ? (usageData.limits.weekly / 1073741824).toFixed(2) : "0";
+  const weeklyInput = $("#limit-weekly");
+  if (document.activeElement !== weeklyInput) {
+    const value = usageData.limits.weekly > 0 ? (usageData.limits.weekly / 1073741824).toFixed(2) : "0";
+    if (weeklyInput.value !== value) weeklyInput.value = value;
   }
   $("#sw-domain-tracking").checked = !!usageData.domainTracking;
+  // The 1 Hz live tick keeps the counters above fresh; rebuild the heavier
+  // history sections (events, node health, attribution, chart) at most every 5 s
+  // unless an explicit caller asks for a full refresh.
+  const now = Date.now();
+  if (!force && now - lastStatsHeavyRender < 5000) return;
+  lastStatsHeavyRender = now;
   renderEventList();
   renderNodeHealth();
   renderAttribution();
@@ -1842,13 +1969,15 @@ function drawStatsChart() {
 /* ---------- proxies ---------- */
 
 async function refreshGroups() {
+  if (!state || !state.running) {
+    groups = [];
+    proxyGroupIndex = 0;
+    renderGroups();
+    return;
+  }
+  if (groupsBusy) return;
+  groupsBusy = true;
   try {
-    if (!state || !state.running) {
-      groups = [];
-      proxyGroupIndex = 0;
-      renderGroups();
-      return;
-    }
     const previousName = groups[proxyGroupIndex] ? groups[proxyGroupIndex].name : "";
     const nodeLimit = proxyNodeLimit;
     const res = demo ? await demoApi("get_proxy_groups") : await api("get_proxy_groups");
@@ -1867,7 +1996,15 @@ async function refreshGroups() {
         summary.querySelector("h2").textContent = group.name;
         summary.querySelector(".proxy-summary-node strong").textContent = proxyEffectiveNode(group);
         summary.querySelector(".proxy-summary-type").textContent = group.type || "Selector";
-        summary.querySelector(".proxy-chain").innerHTML = proxyChainFor(group).map((part, index) => `<span class="proxy-chain-part${index === proxyChainFor(group).length - 1 ? " final" : ""}" data-no-i18n>${esc(part)}</span>`).join('<span class="proxy-arrow">→</span>') + (delay ? " · " + delay : "");
+        const chain = proxyChainFor(group);
+        const chainBox = summary.querySelector(".proxy-chain");
+        if (chainBox) {
+          const chainHtml = chain.map((part, index) => `<span class="proxy-chain-part${index === chain.length - 1 ? " final" : ""}" data-no-i18n>${esc(part)}</span>`).join('<span class="proxy-arrow">→</span>') + (delay ? " · " + delay : "");
+          if (chainBox._lastHtml !== chainHtml) {
+            chainBox._lastHtml = chainHtml;
+            chainBox.innerHTML = chainHtml;
+          }
+        }
       }
       if (!updateGroupPane()) {
         renderGroups();
@@ -1881,6 +2018,8 @@ async function refreshGroups() {
     if (page === "stats") renderNodeHealth();
   } catch (e) {
     console.error(e);
+  } finally {
+    groupsBusy = false;
   }
 }
 
@@ -2244,7 +2383,11 @@ function updateProxyNodeCards() {
     if (kind) kind.textContent = type;
     const meta = card.querySelector(".node-meta");
     if (meta) {
-      meta.innerHTML = `${active ? '<span class="node-active-label">使用中</span>' : ""}${delayBadge(group.name, node)}${qualityBadge(group.name, node.name)}<button class="node-retest" data-retest-node="${esc(node.name)}" title="重新測試此節點">重測</button>`;
+      const metaHtml = `${active ? '<span class="node-active-label">使用中</span>' : ""}${delayBadge(group.name, node)}${qualityBadge(group.name, node.name)}<button class="node-retest" data-retest-node="${esc(node.name)}" title="重新測試此節點">重測</button>`;
+      if (meta._lastHtml !== metaHtml) {
+        meta._lastHtml = metaHtml;
+        meta.innerHTML = metaHtml;
+      }
     }
   });
 }
@@ -2266,7 +2409,13 @@ function updateGroupPane() {
     const copy = item.querySelector(".proxy-group-now");
     if (name) name.textContent = group.name;
     if (type) type.textContent = group.type || "";
-    if (copy) copy.innerHTML = `出口：<b data-no-i18n>${esc(now)}</b>${activeNode ? " · " + delayBadge(group.name, activeNode) : ""}`;
+    if (copy) {
+      const copyHtml = `出口：<b data-no-i18n>${esc(now)}</b>${activeNode ? " · " + delayBadge(group.name, activeNode) : ""}`;
+      if (copy._lastHtml !== copyHtml) {
+        copy._lastHtml = copyHtml;
+        copy.innerHTML = copyHtml;
+      }
+    }
   }
   return true;
 }
@@ -2394,11 +2543,24 @@ function renderVpnAdvanced() {
   }
 }
 
+function vpnPendingLabel(pending) {
+  if (pending === "connecting") return "連線中…";
+  if (pending === "disconnecting") return "斷線中…";
+  if (pending === "deleting" || pending === "forgetting") return "處理中…";
+  return "";
+}
+
 async function refreshVpn(silent = false) {
-  if (vpnRefreshing) return vpnData;
+  if (vpnRefreshing) {
+    vpnRefreshQueued = true;
+    return vpnData;
+  }
   vpnRefreshing = true;
   const btn = $("#btn-vpn-refresh");
-  if (btn && !silent) btn.disabled = true;
+  if (btn && !silent) {
+    btn.disabled = true;
+    btn.textContent = "讀取中…";
+  }
   try {
     const res = demo ? await demoApi("vpn_list") : await api("vpn_list");
     vpnData = res || { ok: false, supported: true, connections: [], error: "無法讀取 Windows VPN" };
@@ -2411,8 +2573,29 @@ async function refreshVpn(silent = false) {
     return vpnData;
   } finally {
     vpnRefreshing = false;
-    if (btn && !silent) btn.disabled = false;
+    if (btn && !silent) {
+      btn.disabled = false;
+      btn.textContent = "重新整理";
+    }
+    if (vpnRefreshQueued) {
+      vpnRefreshQueued = false;
+      refreshVpn(true).catch(() => {});
+    }
   }
+}
+
+function renderVpnWarning(connected = null) {
+  const warning = $("#vpn-warning");
+  if (!warning) return;
+  if (connected === null) {
+    const connections = vpnData && Array.isArray(vpnData.connections) ? vpnData.connections : [];
+    connected = connections.filter((item) => item.connected);
+  }
+  const conflict = !!(connected.length && state && state.sys_proxy);
+  warning.classList.toggle("hidden", !conflict);
+  warning.textContent = conflict
+    ? "VPN 與系統代理同時開啟，路由可能衝突。建議只保留其中一種接管方式。"
+    : "";
 }
 
 function renderVpnPage() {
@@ -2424,35 +2607,32 @@ function renderVpnPage() {
 
   const connections = vpnData && Array.isArray(vpnData.connections) ? vpnData.connections : [];
   const connected = connections.filter((item) => item.connected);
-  warning.classList.toggle("hidden", !(connected.length && state && state.sys_proxy));
-  warning.textContent = connected.length && state && state.sys_proxy
-    ? "VPN 與系統代理同時開啟，路由可能衝突。建議只保留其中一種接管方式。"
-    : "";
+  renderVpnWarning(connected);
 
+  let summaryText;
+  let html;
   if (vpnData && vpnData.supported === false) {
-    summary.textContent = "Windows VPN 無法使用。";
-    box.innerHTML = '<div class="vpn-empty">此功能僅支援 Windows 內建 VPN。</div>';
-    return;
-  }
-  if (vpnData && vpnData.ok === false) {
-    summary.textContent = "讀取 VPN 失敗。";
-    box.innerHTML = `<div class="vpn-empty">${esc(vpnData.error || "無法讀取 Windows VPN")}</div>`;
-    return;
-  }
-
-  summary.textContent = connected.length
-    ? "已連線 VPN：" + connected.length
-    : connections.length
-      ? "目前沒有 VPN 連線。"
-      : "尚未建立 VPN 連線。";
-  if (!connections.length) {
-    box.innerHTML = '<div class="vpn-empty">尚未建立 VPN 連線。點「新增 VPN」建立設定。</div>';
-    return;
-  }
-  box.innerHTML = connections.map((item) => {
-    const status = vpnStatusInfo(item);
-    const detail = [vpnTypeLabel(item.type), item.credential_saved ? "Windows 已安全儲存登入資訊" : "首次連線需輸入密碼"].filter(Boolean).join(" · ");
-    return `<div class="vpn-row" data-vpn-name="${esc(item.name)}">
+    summaryText = "Windows VPN 無法使用。";
+    html = '<div class="vpn-empty">此功能僅支援 Windows 內建 VPN。</div>';
+  } else if (vpnData && vpnData.ok === false) {
+    summaryText = "讀取 VPN 失敗。";
+    html = `<div class="vpn-empty">${esc(vpnData.error || "無法讀取 Windows VPN")}</div>`;
+  } else {
+    summaryText = connected.length
+      ? "已連線 VPN：" + connected.length
+      : connections.length
+        ? "目前沒有 VPN 連線。"
+        : "尚未建立 VPN 連線。";
+    if (!connections.length) {
+      html = '<div class="vpn-empty">尚未建立 VPN 連線。點「新增 VPN」建立設定。</div>';
+    } else {
+      html = connections.map((item) => {
+        const pending = vpnPending.get(item.name) || "";
+        const busy = !!pending;
+        const status = busy ? { label: vpnPendingLabel(pending), cls: "warn" } : vpnStatusInfo(item);
+        const detail = [vpnTypeLabel(item.type), item.credential_saved ? "Windows 已安全儲存登入資訊" : "首次連線需輸入密碼"].filter(Boolean).join(" · ");
+        const disabled = busy ? " disabled" : "";
+        return `<div class="vpn-row${busy ? " busy" : ""}" data-vpn-name="${esc(item.name)}"${busy ? ' aria-busy="true"' : ""}>
       <div class="vpn-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l7 3v5c0 4.5-2.9 8.2-7 10-4.1-1.8-7-5.5-7-10V6l7-3z"/><path d="M9.5 12.5l1.7 1.7 3.5-3.8"/></svg>
       </div>
@@ -2462,14 +2642,29 @@ function renderVpnPage() {
       </div>
       <span class="vpn-status ${status.cls}">${status.label}</span>
       <div class="vpn-actions">
-        ${item.credential_saved && !item.connected ? `<button class="btn ghost small" data-vpn-action="forget_credentials" data-vpn-name="${esc(item.name)}">清除憑證</button>` : ""}
-        ${!item.connected ? `<button class="btn ghost small" data-vpn-action="edit" data-vpn-name="${esc(item.name)}" data-vpn-server="${esc(item.server)}" data-vpn-type="${esc(item.type)}">編輯</button>` : ""}
-        ${!item.connected ? `<button class="btn ghost small" data-vpn-action="delete" data-vpn-name="${esc(item.name)}">刪除</button>` : ""}
-        <button class="btn ghost small" data-vpn-action="${item.connected ? "disconnect" : "connect"}" data-vpn-name="${esc(item.name)}">${item.connected ? "斷開" : "連線"}</button>
+        ${item.credential_saved && !item.connected ? `<button class="btn ghost small" data-vpn-action="forget_credentials" data-vpn-name="${esc(item.name)}"${disabled}>清除憑證</button>` : ""}
+        ${!item.connected ? `<button class="btn ghost small" data-vpn-action="edit" data-vpn-name="${esc(item.name)}" data-vpn-server="${esc(item.server)}" data-vpn-type="${esc(item.type)}"${disabled}>編輯</button>` : ""}
+        ${!item.connected ? `<button class="btn ghost small" data-vpn-action="delete" data-vpn-name="${esc(item.name)}"${disabled}>刪除</button>` : ""}
+        <button class="btn ghost small" data-vpn-action="${item.connected ? "disconnect" : "connect"}" data-vpn-name="${esc(item.name)}"${disabled}>${item.connected ? "斷開" : "連線"}</button>
       </div>
     </div>`;
-  }).join("");
+      }).join("");
+    }
+  }
+  summary.textContent = summaryText;
+  // The state poll calls renderAll(); rebuild the VPN list only when it changes
+  // or a pending transition starts/finishes.
+  const pendingKey = Array.from(vpnPending.entries())
+    .map(([name, pendingState]) => `${name}:${pendingState}`)
+    .sort()
+    .join("|");
+  const cacheKey = pendingKey + "\n" + html;
+  if (cacheKey !== lastVpnHtml || box.innerHTML !== html) {
+    lastVpnHtml = cacheKey;
+    box.innerHTML = html;
+  }
 }
+let lastVpnHtml = "";
 
 async function vpnAction(name, action, button = null) {
   if (action === "edit") {
@@ -2480,17 +2675,23 @@ async function vpnAction(name, action, button = null) {
     });
     return;
   }
-  if (action === "delete") {
-    if (!confirm(tr("確定刪除 VPN？") + "\n" + name)) return;
-    try {
+  if (!name || vpnPending.has(name)) return;
+  const pendingState = action === "connect" ? "connecting"
+    : action === "disconnect" ? "disconnecting"
+      : action === "delete" ? "deleting"
+        : action === "forget_credentials" ? "forgetting"
+          : "";
+  if (!pendingState) return;
+  if (action === "delete" && !confirm(tr("確定刪除 VPN？") + "\n" + name)) return;
+  vpnPending.set(name, pendingState);
+  renderVpnPage();
+  try {
+    if (action === "delete") {
       const res = demo ? await demoApi("vpn_delete", name) : await api("vpn_delete", name);
       if (!res || !res.ok) toast((res && res.error) || "刪除 VPN 失敗", "error");
       else toast("VPN 已刪除", "ok");
-      await refreshVpn(true);
-    } catch (e) { toast(String(e), "error"); }
-    return;
-  }
-  try {
+      return;
+    }
     const res = demo ? await demoApi("vpn_" + action, name) : await api("vpn_" + action, name);
     if (res && res.needs_credentials) {
       if (res.stale_credentials) toast("VPN 憑證已失效，請重新輸入密碼", "error");
@@ -2506,9 +2707,12 @@ async function vpnAction(name, action, button = null) {
       else toast("VPN 已連線並通過網路驗證", "ok");
     } else if (action === "forget_credentials") toast("VPN 憑證已清除", "ok");
     else toast("VPN 已斷開", "ok");
-    await refreshVpn(true);
   } catch (e) {
     toast(String(e), "error");
+  } finally {
+    vpnPending.delete(name);
+    renderVpnPage();
+    refreshVpn(true).catch(() => {});
   }
 }
 
@@ -2535,7 +2739,7 @@ function closeVpnCredentialModal() {
 
 async function submitVpnCredentials(ev) {
   ev.preventDefault();
-  if (!pendingVpnCredential) return;
+  if (vpnCredSubmitting || !pendingVpnCredential) return;
   const username = $("#vpn-credential-user").value.trim();
   const password = $("#vpn-credential-password").value;
   const remember = $("#vpn-credential-remember").checked;
@@ -2546,11 +2750,15 @@ async function submitVpnCredentials(ev) {
     errorBox.classList.remove("hidden");
     return;
   }
+  const name = pendingVpnCredential.name;
+  if (vpnPending.has(name)) return;
+  vpnCredSubmitting = true;
+  vpnPending.set(name, "connecting");
+  renderVpnPage();
   btn.disabled = true;
   btn.textContent = "連線中…";
   errorBox.classList.add("hidden");
   try {
-    const name = pendingVpnCredential.name;
     const res = demo
       ? await demoApi("vpn_connect_with_credentials", name, username, password, remember)
       : await api("vpn_connect_with_credentials", name, username, password, remember);
@@ -2567,13 +2775,16 @@ async function submitVpnCredentials(ev) {
     } else {
       toast("VPN 已連線並通過網路驗證", "ok");
     }
-    await refreshVpn(true);
   } catch (e) {
     errorBox.textContent = String(e);
     errorBox.classList.remove("hidden");
   } finally {
+    vpnCredSubmitting = false;
+    vpnPending.delete(name);
+    renderVpnPage();
     btn.disabled = false;
     btn.textContent = "連線";
+    refreshVpn(true).catch(() => {});
   }
 }
 
@@ -2691,7 +2902,7 @@ function startVpnPolling() {
   if (vpnRefreshTimer !== null) window.clearInterval(vpnRefreshTimer);
   vpnRefreshTimer = window.setInterval(() => {
     if (page === "vpn" && !document.hidden && !vpnRefreshing) refreshVpn(true);
-  }, 8000);
+  }, 30000);
 }
 
 function stopVpnPolling() {
@@ -2703,13 +2914,18 @@ function stopVpnPolling() {
 
 /* ---------- logs ---------- */
 
-async function refreshLogs() {
+async function refreshLogs(useCache = false) {
+  if (logsBusy) return;
+  logsBusy = true;
   try {
-    const res = demo ? await demoApi("get_logs") : await api("get_logs");
-    const rawLines = (res && res.lines) || [];
+    if (!useCache || !cachedLogLines) {
+      const res = demo ? await demoApi("get_logs") : await api("get_logs");
+      cachedLogLines = (res && res.lines) || [];
+    }
+    const rawLines = cachedLogLines;
     const query = logSearch.trim().toLowerCase();
     const filtered = rawLines.filter((line) => {
-      const problem = /error|fail|warn|失敗|錯誤|逾時|超时/i.test(line);
+      const problem = LOG_PROBLEM_RE.test(line);
       if (logOnlyProblems && !problem) return false;
       return !query || String(line).toLowerCase().includes(query);
     });
@@ -2720,14 +2936,21 @@ async function refreshLogs() {
       else lines.push({ text: line, count: 1 });
     }
     const box = $("#logbox");
-    box.innerHTML = lines.length
+    const html = lines.length
       ? lines.map((item) => {
-        const cls = /error|fail|失敗|錯誤|逾時|超时/i.test(item.text) ? "log-error" : /warn/i.test(item.text) ? "log-warn" : "";
+        const cls = LOG_ERROR_RE.test(item.text) ? "log-error" : LOG_WARN_RE.test(item.text) ? "log-warn" : "";
         return `<span class="${cls}">${esc(item.text)}${item.count > 1 ? esc(`  ×${item.count}`) : ""}</span>`;
       }).join("\n")
       : "（尚無符合條件的日誌）";
+    if (html !== lastLogHtml) {
+      box.innerHTML = html;
+      lastLogHtml = html;
+    }
     if ($("#log-autoscroll").checked) box.scrollTop = box.scrollHeight;
   } catch (e) { /* ignore */ }
+  finally {
+    logsBusy = false;
+  }
 }
 
 /* ---------- network diagnostics ---------- */
@@ -2849,7 +3072,8 @@ function switchPage(name) {
   $$(".page").forEach((p) => p.classList.toggle("active", p.id === "page-" + name));
   if (name === "proxies") refreshGroups();
   if (name === "vpn") {
-    refreshVpn();
+    if (vpnData) renderVpnPage();
+    refreshVpn(true);
     startVpnPolling();
   } else {
     stopVpnPolling();
@@ -2886,11 +3110,13 @@ function bindActions() {
   });
 
   $("#sw-sysproxy").addEventListener("change", async (ev) => {
-    const on = ev.target.checked;
-    ev.target.disabled = true;
+    const target = ev.currentTarget;
+    if (!target) return;
+    const on = target.checked;
+    target.disabled = true;
     try {
       if (on && !(await disableVpnsForProxy())) {
-        ev.target.checked = false;
+        target.checked = false;
         return;
       }
       const res = await api("set_system_proxy", on);
@@ -2904,14 +3130,20 @@ function bindActions() {
       }
       await refreshState();
       await refreshEgress(true);
-    } catch (e) { toast(String(e), "error"); }
-    finally { ev.target.disabled = false; }
+      target.checked = !!(state && state.sys_proxy);
+    } catch (e) {
+      toast(String(e), "error");
+      target.checked = !!(state && state.sys_proxy);
+    }
+    finally { target.disabled = false; }
   });
 
   $("#mode-seg").addEventListener("click", async (ev) => {
-    const b = ev.target.closest("button[data-mode]");
+    const target = ev.target;
+    const b = target.closest("button[data-mode]");
     if (!b) return;
-    const res = await api("set_mode", b.dataset.mode);
+    const mode = b.dataset.mode;
+    const res = await api("set_mode", mode);
     if (res && res.ok === false) toast(res.error || "切換失敗", "error");
     await refreshState();
   });
@@ -2933,27 +3165,28 @@ function bindActions() {
   });
 
   $("#groups").addEventListener("click", async (ev) => {
-    const groupButton = ev.target.closest("[data-select-group]");
+    const target = ev.target;
+    const groupButton = target.closest("[data-select-group]");
     if (groupButton) {
       proxyGroupIndex = Number(groupButton.dataset.selectGroup) || 0;
       proxyNodeLimit = 240;
       renderGroups();
       return;
     }
-    const filterButton = ev.target.closest("[data-node-filter]");
+    const filterButton = target.closest("[data-node-filter]");
     if (filterButton) {
       proxyFilter = filterButton.dataset.nodeFilter || "all";
       proxyNodeLimit = 240;
       renderGroups();
       return;
     }
-    const strategyButton = ev.target.closest("[data-proxy-strategy]");
+    const strategyButton = target.closest("[data-proxy-strategy]");
     if (strategyButton) {
       const group = groups[proxyGroupIndex];
       if (group) setProxyStrategy(group.name, strategyButton.dataset.proxyStrategy);
       return;
     }
-    const t = ev.target.closest("button[data-test]");
+    const t = target.closest("button[data-test]");
     if (t) {
       const g = groups[Number(t.dataset.test)];
       if (!g) return;
@@ -2961,14 +3194,14 @@ function bindActions() {
       else runGroupTest(g);
       return;
     }
-    const more = ev.target.closest("[data-node-more]");
+    const more = target.closest("[data-node-more]");
     if (more) {
       proxyNodeLimit += 240;
       more.remove();
       renderProxyNodeList();
       return;
     }
-    const retest = ev.target.closest("[data-retest-node]");
+    const retest = target.closest("[data-retest-node]");
     if (retest) {
       retest.disabled = true;
       retest.textContent = "測試中";
@@ -2993,8 +3226,8 @@ function bindActions() {
       finally { retest.disabled = false; retest.textContent = "重測"; }
       return;
     }
-    if (ev.target.closest("[data-retest-node]")) return;
-    const n = ev.target.closest(".node");
+    if (target.closest("[data-retest-node]")) return;
+    const n = target.closest(".node");
     if (n) {
       const res = demo ? await demoApi("select_proxy", n.dataset.group, n.dataset.node) : await api("select_proxy", n.dataset.group, n.dataset.node);
       if (res && res.ok === false) toast(res.error || "切換失敗", "error");
@@ -3065,8 +3298,10 @@ function bindActions() {
   });
 
   $("#subscription-update-hours").addEventListener("change", async (ev) => {
+    const target = ev.currentTarget;
+    if (!target) return;
     try {
-      const res = await api("set_subscription_auto_update", Number(ev.target.value));
+      const res = await api("set_subscription_auto_update", Number(target.value));
       if (!res || !res.ok) toast((res && res.error) || "保存自動更新設定失敗", "error");
       else toast("訂閱自動更新設定已保存", "ok");
       await refreshState();
@@ -3095,7 +3330,8 @@ function bindActions() {
   });
 
   $("#profile-list").addEventListener("click", async (ev) => {
-    const btn = ev.target.closest("button[data-act]");
+    const target = ev.target;
+    const btn = target.closest("button[data-act]");
     if (!btn) return;
     const row = btn.closest(".profile-row");
     const id = row && row.dataset.id;
@@ -3142,7 +3378,8 @@ function bindActions() {
   });
 
   $("#node-health").addEventListener("click", async (ev) => {
-    const btn = ev.target.closest("button[data-use-node]");
+    const target = ev.target;
+    const btn = target.closest("button[data-use-node]");
     if (!btn) return;
     ev.preventDefault();
     ev.stopPropagation();
@@ -3214,11 +3451,11 @@ function bindActions() {
   });
   $("#log-search").addEventListener("input", (ev) => {
     logSearch = ev.target.value;
-    refreshLogs();
+    refreshLogs(true);
   });
   $("#log-only-problems").addEventListener("change", (ev) => {
     logOnlyProblems = ev.target.checked;
-    refreshLogs();
+    refreshLogs(true);
   });
   $("#btn-check-update").addEventListener("click", () => checkForUpdates(true));
   $("#sw-auto-update").addEventListener("change", (ev) => {
@@ -3238,7 +3475,9 @@ function bindActions() {
     redrawCharts();
   });
   $("#select-language").addEventListener("change", async (ev) => {
-    prefs.language = ev.target.value;
+    const target = ev.currentTarget;
+    if (!target) return;
+    prefs.language = target.value;
     savePreferences();
     applyLanguage(prefs.language);
     renderAll();
@@ -3428,7 +3667,7 @@ function bindActions() {
   document.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape") return;
     if (!$("#update-modal").classList.contains("hidden")) closeUpdatePrompt();
-    else if (!$("#vpn-credential-modal").classList.contains("hidden")) closeVpnCredentialModal();
+    else if (!$("#vpn-credential-modal").classList.contains("hidden") && !vpnCredSubmitting) closeVpnCredentialModal();
     else if (!$("#vpn-profile-modal").classList.contains("hidden")) closeVpnProfileModal();
     else if (!$("#diagnostics-modal").classList.contains("hidden")) closeDiagnostics();
   });
@@ -3436,14 +3675,13 @@ function bindActions() {
   $("#btn-vpn-refresh").addEventListener("click", () => refreshVpn());
   $("#btn-vpn-settings").addEventListener("click", () => openVpnProfileModal("add"));
   $("#vpn-list").addEventListener("click", async (ev) => {
-    const btn = ev.target.closest("[data-vpn-action]");
+    const target = ev.target;
+    const btn = target.closest("[data-vpn-action]");
     if (!btn || btn.disabled) return;
-    btn.disabled = true;
-    try {
-      await vpnAction(btn.dataset.vpnName, btn.dataset.vpnAction, btn);
-    } finally {
-      btn.disabled = false;
-    }
+    const name = btn.dataset.vpnName;
+    const action = btn.dataset.vpnAction;
+    if (vpnPending.has(name)) return;
+    await vpnAction(name, action, btn);
   });
   $$(".toggle-switch[data-vpn-setting]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -3452,10 +3690,14 @@ function bindActions() {
     });
   });
   $("#vpn-credential-form").addEventListener("submit", submitVpnCredentials);
-  $("#btn-close-vpn-credential").addEventListener("click", closeVpnCredentialModal);
-  $("#btn-cancel-vpn-credential").addEventListener("click", closeVpnCredentialModal);
+  $("#btn-close-vpn-credential").addEventListener("click", () => {
+    if (!vpnCredSubmitting) closeVpnCredentialModal();
+  });
+  $("#btn-cancel-vpn-credential").addEventListener("click", () => {
+    if (!vpnCredSubmitting) closeVpnCredentialModal();
+  });
   $("#vpn-credential-modal").addEventListener("click", (ev) => {
-    if (ev.target === $("#vpn-credential-modal")) closeVpnCredentialModal();
+    if (ev.target === $("#vpn-credential-modal") && !vpnCredSubmitting) closeVpnCredentialModal();
   });
   $("#vpn-profile-form").addEventListener("submit", submitVpnProfile);
   $("#btn-close-vpn-profile").addEventListener("click", closeVpnProfileModal);
@@ -3469,17 +3711,23 @@ function bindActions() {
       if (networkModeBusy) return;
       const mode = button.dataset.networkMode;
       networkModeBusy = true;
+      const originalLabel = button.textContent;
+      const originalBusy = button.getAttribute("aria-busy");
+      button.textContent = "套用中…";
+      button.setAttribute("aria-busy", "true");
       $$(".network-mode-btn").forEach((item) => { item.disabled = true; });
       try {
         const res = demo ? await demoApi("set_network_mode", mode) : await api("set_network_mode", mode);
-      if (!demo) await reconcileNetwork(true);
+        await reconcileNetwork(true);
         if (!res || !res.ok) toast((res && res.error) || "切換網路模式失敗", "error");
         else toast("網路接管模式已更新", "ok");
-        await refreshState();
         await refreshVpn(true);
       } catch (e) { toast(String(e), "error"); }
       finally {
         networkModeBusy = false;
+        button.textContent = originalLabel;
+        if (originalBusy === null) button.removeAttribute("aria-busy");
+        else button.setAttribute("aria-busy", originalBusy);
         $$(".network-mode-btn").forEach((item) => { item.disabled = false; });
         renderNetworkMode();
       }
@@ -3492,9 +3740,11 @@ function bindActions() {
   $("#btn-flush-dns").addEventListener("click", (ev) => repairNetwork("flush", ev.currentTarget));
   $("#btn-reset-network").addEventListener("click", (ev) => resetNetwork(ev.currentTarget));
   $("#btn-reconcile").addEventListener("click", async (ev) => {
-    ev.currentTarget.disabled = true;
-    await reconcileNetwork(false);
-    ev.currentTarget.disabled = false;
+    const btn = ev.currentTarget;
+    if (!btn) return;
+    btn.disabled = true;
+    try { await reconcileNetwork(false); }
+    finally { btn.disabled = false; }
   });
 
   $$("[data-open-url]").forEach((b) => b.addEventListener("click", () => {
@@ -3512,7 +3762,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   installUiCrashHandlers();
   applyTheme(prefs.theme);
   applyFontSize(prefs.fontSize);
-  demo = !((window.pywebview && window.pywebview.api) || (window.__TAURI__ && window.__TAURI__.core));
   applyLanguage(prefs.language);
   if (window.KumoI18n) window.KumoI18n.observe();
   const systemTheme = window.matchMedia("(prefers-color-scheme: light)");
@@ -3522,6 +3771,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (systemTheme.addEventListener) systemTheme.addEventListener("change", onSystemThemeChange);
   else if (systemTheme.addListener) systemTheme.addListener(onSystemThemeChange);
   await waitBridge();
+  demo = !((window.pywebview && window.pywebview.api) || (window.__TAURI__ && window.__TAURI__.core));
   if (demo) {
     if (!new URLSearchParams(location.search).has("preview")) {
       $("#demo-banner").classList.remove("hidden");
@@ -3532,24 +3782,28 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   await refreshState();
-  reconcileNetwork(true).catch(() => {});
-  refreshEgress(true).catch(() => {});
-  initSubscriptionAutoUpdate();
+  drawSpark();
+  if (page === "stats") renderStatsPage();
+  initUpdateChecker();
   if (page === "proxies") await refreshGroups();
   if (page === "vpn") await refreshVpn();
   if (page === "logs") await refreshLogs();
-  drawSpark();
-  renderStatsPage();
-  initUpdateChecker();
 
   const wanted = new URLSearchParams(location.search).get("page");
   if (wanted && document.getElementById("page-" + wanted)) switchPage(wanted);
 
+  // Non-critical startup probes run after first paint so the initial render is
+  // never competing with reconcile, subscription, and update network calls.
+  window.setTimeout(() => { reconcileNetwork(true).catch(() => {}); }, 150);
+  window.setTimeout(initSubscriptionAutoUpdate, 4000);
+
+  // UI polling pauses while hidden; tickLive keeps sampling traffic stats at a
+  // low rate so domain/rule attribution and usage totals stay accurate.
   setInterval(tickLive, 1000);
-  setInterval(refreshState, 5000);
-  setInterval(() => refreshEgress(false), 60_000);
-  setInterval(() => { if (page === "logs") refreshLogs(); }, 2000);
-  setInterval(() => { if (page === "proxies" && state && state.running) refreshGroups(); }, 6000);
+  setInterval(() => { if (!document.hidden) refreshState(); }, 5000);
+  setInterval(() => { if (!document.hidden) refreshEgress(false); }, 60_000);
+  setInterval(() => { if (!document.hidden && page === "logs") refreshLogs(); }, 2000);
+  setInterval(() => { if (!document.hidden && page === "proxies" && state && state.running) refreshGroups(); }, 6000);
   setInterval(autoRetestStaleActive, 30_000);
   setInterval(initSubscriptionAutoUpdate, 60 * 60 * 1000);
 
@@ -3558,8 +3812,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (page === "stats") drawStatsChart();
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) saveUsageData(true);
-    else if (page === "vpn") refreshVpn(true);
+    if (document.hidden) {
+      saveUsageData(true);
+      return;
+    }
+    refreshState();
+    if (page === "vpn") refreshVpn(true);
+    else if (page === "logs") refreshLogs();
+    else if (page === "proxies" && state && state.running) refreshGroups();
   });
   window.addEventListener("pagehide", () => saveUsageData(true));
   window.addEventListener("beforeunload", () => saveUsageData(true));

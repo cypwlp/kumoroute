@@ -3,7 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -31,19 +31,27 @@ pub fn base_url(port: u16) -> String {
 
 pub fn api(method: &str, port: u16, path: &str, body: Option<Value>, timeout: u64) -> Result<Value, String> {
     let url = format!("{}{}", base_url(port), path);
-    let req = match method {
-        "PUT" => ureq::put(&url),
-        "PATCH" => ureq::patch(&url),
-        "POST" => ureq::post(&url),
-        "DELETE" => ureq::delete(&url),
-        _ => ureq::get(&url),
-    }
-    .timeout(Duration::from_secs(timeout));
-    let resp = match body {
-        Some(b) => req.send_json(b),
-        None => req.call(),
-    }
-    .map_err(|e| e.to_string())?;
+    let response = if method.eq_ignore_ascii_case("GET") {
+        // GET polling is frequent, so reuse one Agent to keep its keep-alive
+        // connection pool. Mutating requests use a fresh Agent because a pooled
+        // socket can be stale after the core restarts and non-idempotent retries
+        // are not automatic in ureq.
+        static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+        let agent = AGENT.get_or_init(ureq::Agent::new);
+        let req = agent.request(method, &url).timeout(Duration::from_secs(timeout));
+        match body {
+            Some(b) => req.send_json(b),
+            None => req.call(),
+        }
+    } else {
+        let agent = ureq::Agent::new();
+        let req = agent.request(method, &url).timeout(Duration::from_secs(timeout));
+        match body {
+            Some(b) => req.send_json(b),
+            None => req.call(),
+        }
+    };
+    let resp = response.map_err(|e| e.to_string())?;
     let text = resp.into_string().map_err(|e| e.to_string())?;
     if text.trim().is_empty() {
         return Ok(Value::Null);
@@ -347,6 +355,11 @@ impl Core {
     }
 }
 
+fn ansi_regex() -> &'static regex::Regex {
+    static ANSI: OnceLock<regex::Regex> = OnceLock::new();
+    ANSI.get_or_init(|| regex::Regex::new(r"\x1b\[[0-9;]*m").expect("valid ANSI escape regex"))
+}
+
 pub fn log_tail(max_bytes: u64) -> String {
     let p = data_dir().join("logs").join("core.log");
     let mut f = match File::open(&p) {
@@ -358,7 +371,7 @@ pub fn log_tail(max_bytes: u64) -> String {
     let mut buf = Vec::new();
     let _ = f.read_to_end(&mut buf);
     let text = String::from_utf8_lossy(&buf);
-    let re = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+    let re = ansi_regex();
     let lines: Vec<String> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -378,7 +391,7 @@ pub fn log_lines(max: usize) -> Vec<String> {
     let mut buf = Vec::new();
     let _ = f.read_to_end(&mut buf);
     let text = String::from_utf8_lossy(&buf);
-    let re = regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap();
+    let re = ansi_regex();
     let lines: Vec<String> = text
         .lines()
         .map(|l| re.replace_all(l, "").to_string())

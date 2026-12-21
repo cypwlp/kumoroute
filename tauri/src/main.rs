@@ -151,54 +151,96 @@ fn main() {
                 state::set_resource_dir(rd);
             }
             setup_tray(app);
-            let shared = app.state::<commands::Shared>();
-            let mut s = shared.lock().unwrap();
-            let recovery = proxy::recover_stale_proxy(&mut s.store);
-            if recovery.attempted {
-                state::app_log(&format!(
-                    "stale proxy recovery attempted: restored={}, stale={}, error={:?}",
-                    recovery.restored, recovery.cleared_stale, recovery.error
-                ));
-                s.proxy_recovery = Some(recovery);
-            }
-            // Make the OS match the saved takeover mode before any UI shows up.
-            let reconciled = commands::reconcile_now(&mut s);
-            if reconciled.get("changed").and_then(Value::as_bool).unwrap_or(false) {
-                state::app_log(&format!(
-                    "startup reconcile: mode={} sys_proxy={} needs_relogin={}",
-                    reconciled.get("mode").and_then(Value::as_str).unwrap_or(""),
-                    reconciled.get("sys_proxy").and_then(Value::as_bool).unwrap_or(false),
-                    reconciled.get("needs_relogin").and_then(Value::as_bool).unwrap_or(false),
-                ));
-            }
-            let port = s.store.data.controller_port;
-            if let Ok(rt) = s.profiles.build_runtime(&s.store) {
-                if let Err(e) = s.core.start(port, rt) {
-                    state::app_log(&format!("initial core start failed: {e}"));
-                }
-            }
-            drop(s);
-
-            // Windows (and some browsers) can re-enable the system proxy from a
-            // stale cache a few seconds after it was turned off. While the user
-            // asked for "VPN only", keep asserting that state instead of letting
-            // the machine silently drift back to proxying through mihomo.
+            // Everything that can block on disk, PowerShell, WinINET or the
+            // mihomo core startup wait runs on a background thread. `.setup`
+            // runs on the UI thread before the window is created, so doing that
+            // work here kept the app from painting for many seconds.
             let handle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(15));
+            std::thread::spawn(move || {
                 let shared = handle.state::<commands::Shared>();
-                let mut s = match shared.lock() {
-                    Ok(v) => v,
-                    Err(e) => e.into_inner(),
-                };
-                if s.store.data.network_mode != "vpn" || !proxy::any_proxy_on() {
-                    continue;
+                {
+                    let mut s = match shared.lock() {
+                        Ok(v) => v,
+                        Err(e) => e.into_inner(),
+                    };
+                    let recovery = proxy::recover_stale_proxy(&mut s.store);
+                    if recovery.attempted {
+                        state::app_log(&format!(
+                            "stale proxy recovery attempted: restored={}, stale={}, error={:?}",
+                            recovery.restored, recovery.cleared_stale, recovery.error
+                        ));
+                        s.proxy_recovery = Some(recovery);
+                    }
+                    // Make the OS match the saved takeover mode before any UI shows up.
+                    let reconciled = commands::reconcile_now(&mut s);
+                    if reconciled.get("changed").and_then(Value::as_bool).unwrap_or(false) {
+                        state::app_log(&format!(
+                            "startup reconcile: mode={} sys_proxy={} needs_relogin={}",
+                            reconciled.get("mode").and_then(Value::as_str).unwrap_or(""),
+                            reconciled.get("sys_proxy").and_then(Value::as_bool).unwrap_or(false),
+                            reconciled.get("needs_relogin").and_then(Value::as_bool).unwrap_or(false),
+                        ));
+                    }
+                    let port = s.store.data.controller_port;
+                    if let Ok(rt) = s.profiles.build_runtime(&s.store) {
+                        if let Err(e) = s.core.start(port, rt) {
+                            state::app_log(&format!("initial core start failed: {e}"));
+                        }
+                    }
                 }
-                let port = s.store.data.controller_port;
-                match proxy::set_system_proxy(&mut s.store, false, core::is_up(port)) {
-                    Ok(off) if off => state::app_log("proxy guard: still proxied after disable"),
-                    Ok(_) => state::app_log("proxy guard: system proxy re-disabled (vpn mode)"),
-                    Err(e) => state::app_log(&format!("proxy guard: disable failed: {e}")),
+
+                // Windows (and some browsers) can re-enable the system proxy from a
+                // stale cache a few seconds after it was turned off. While the user
+                // asked for "VPN only", keep asserting that state instead of letting
+                // the machine silently drift back to proxying through mihomo.
+                let mut interval = std::time::Duration::from_secs(15);
+                let mut last_state: &'static str = "";
+                loop {
+                    std::thread::sleep(interval);
+                    // Read under a short lock and release it before probing WinINET
+                    // or the core, so the guard never stalls the UI commands.
+                    let (network_mode, port) = {
+                        let s = match shared.lock() {
+                            Ok(v) => v,
+                            Err(e) => e.into_inner(),
+                        };
+                        (s.store.data.network_mode.clone(), s.store.data.controller_port)
+                    };
+                    if network_mode != "vpn" || !proxy::any_proxy_on() {
+                        interval = std::time::Duration::from_secs(15);
+                        last_state = "";
+                        continue;
+                    }
+                    let core_up = core::is_up(port);
+                    let result = {
+                        let mut s = match shared.lock() {
+                            Ok(v) => v,
+                            Err(e) => e.into_inner(),
+                        };
+                        proxy::set_system_proxy(&mut s.store, false, core_up)
+                    };
+                    let still_proxied = match &result {
+                        Ok(off) => *off || proxy::any_proxy_on(),
+                        Err(_) => false,
+                    };
+                    let state_text: &'static str = match &result {
+                        Err(_) => "disable failed",
+                        Ok(_) if still_proxied => "still proxied after disable",
+                        Ok(_) => "re-disabled",
+                    };
+                    if state_text != last_state {
+                        match &result {
+                            Err(e) => state::app_log(&format!("proxy guard: disable failed: {e}")),
+                            Ok(_) if still_proxied => state::app_log("proxy guard: still proxied after disable"),
+                            Ok(_) => state::app_log("proxy guard: system proxy re-disabled (vpn mode)"),
+                        }
+                        last_state = state_text;
+                    }
+                    interval = match interval.as_secs() {
+                        0..=15 => std::time::Duration::from_secs(30),
+                        16..=30 => std::time::Duration::from_secs(60),
+                        _ => std::time::Duration::from_secs(120),
+                    };
                 }
             });
             Ok(())
@@ -244,20 +286,53 @@ fn setup_tray(app: &tauri::App) {
                         }
                     }
                     "proxy" => {
-                        let mut s = shared.lock().unwrap();
-                        let port = s.store.data.controller_port;
-                        let on = proxy::is_on(&s.store);
-                        let up = core::is_up(port);
-                        let _ = proxy::set_system_proxy(&mut s.store, !on, up);
+                        let app = (*app).clone();
+                        std::thread::spawn(move || {
+                            let shared = app.state::<commands::Shared>();
+                            let port = {
+                                let s = match shared.lock() {
+                                    Ok(v) => v,
+                                    Err(e) => e.into_inner(),
+                                };
+                                s.store.data.controller_port
+                            };
+                            let on = {
+                                let s = match shared.lock() {
+                                    Ok(v) => v,
+                                    Err(e) => e.into_inner(),
+                                };
+                                proxy::is_on(&s.store)
+                            };
+                            let up = core::is_up(port);
+                            let mut s = match shared.lock() {
+                                Ok(v) => v,
+                                Err(e) => e.into_inner(),
+                            };
+                            let _ = proxy::set_system_proxy(&mut s.store, !on, up);
+                        });
                     }
                     "core" => {
-                        let mut s = shared.lock().unwrap();
-                        let port = s.store.data.controller_port;
-                        if core::is_up(port) {
-                            s.core.stop();
-                        } else if let Ok(rt) = s.profiles.build_runtime(&s.store) {
-                            let _ = s.core.start(port, rt);
-                        }
+                        let app = (*app).clone();
+                        std::thread::spawn(move || {
+                            let shared = app.state::<commands::Shared>();
+                            let port = {
+                                let s = match shared.lock() {
+                                    Ok(v) => v,
+                                    Err(e) => e.into_inner(),
+                                };
+                                s.store.data.controller_port
+                            };
+                            let up = core::is_up(port);
+                            let mut s = match shared.lock() {
+                                Ok(v) => v,
+                                Err(e) => e.into_inner(),
+                            };
+                            if up {
+                                s.core.stop();
+                            } else if let Ok(rt) = s.profiles.build_runtime(&s.store) {
+                                let _ = s.core.start(port, rt);
+                            }
+                        });
                     }
                     "quit" => {
                         commands::cleanup(&shared);

@@ -32,9 +32,63 @@ mod imp {
     };
 
     const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    /// Win32 error returned when the RAS enumeration buffer is too small
+    /// (`ERROR_BUFFER_TOO_SMALL`). The first call passes a null buffer to ask
+    /// for the required size, and it reports this code whenever entries exist.
+    const RAS_ERROR_BUFFER_TOO_SMALL: u32 = 603;
 
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Names of RAS connections that are currently dialed in.
+    fn active_ras_names() -> Vec<String> {
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            let mut size: u32 = 0;
+            let mut count: u32 = 0;
+            unsafe {
+                let code = RasEnumConnectionsW(None, &mut size, &mut count);
+                if code != 0 && code != RAS_ERROR_BUFFER_TOO_SMALL {
+                    return names;
+                }
+                if code == 0 && (count == 0 || size == 0) {
+                    return names;
+                }
+                if size == 0 {
+                    size = (std::mem::size_of::<RASCONNW>() * count.max(1) as usize) as u32;
+                }
+                let entries = size as usize / std::mem::size_of::<RASCONNW>() + 1;
+                let mut buffer: Vec<RASCONNW> = vec![RASCONNW::default(); entries];
+                for item in buffer.iter_mut() {
+                    item.dwSize = std::mem::size_of::<RASCONNW>() as u32;
+                }
+                let mut size = size;
+                let mut count = 0u32;
+                let result = RasEnumConnectionsW(Some(buffer.as_mut_ptr()), &mut size, &mut count);
+                if result == 0 {
+                    for entry in buffer.iter().take(count as usize) {
+                        let name = entry.szEntryName;
+                        let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+                        if let Ok(text) = String::from_utf16(&name[..end]) {
+                            if !text.is_empty() && !names.contains(&text) {
+                                names.push(text);
+                            }
+                        }
+                    }
+                    return names;
+                }
+                if result != RAS_ERROR_BUFFER_TOO_SMALL {
+                    return names;
+                }
+            }
+        }
+        names
+    }
+
+    /// True when Windows currently reports at least one active RAS/VPN connection.
+    pub fn has_active_ras_connection() -> bool {
+        !active_ras_names().is_empty()
     }
 
     /// WinINET stores proxy settings per *connection*: the LAN entry plus one for
@@ -43,25 +97,9 @@ mod imp {
     /// misses the VPN case entirely.
     pub fn active_connections() -> Vec<Option<String>> {
         let mut list: Vec<Option<String>> = vec![None];
-        let mut size: u32 = 0;
-        let mut count: u32 = 0;
-        unsafe {
-            if RasEnumConnectionsW(None, &mut size, &mut count) == 0 && size > 0 {
-                let entries = size as usize / std::mem::size_of::<RASCONNW>() + 1;
-                let mut buffer: Vec<RASCONNW> = vec![RASCONNW::default(); entries];
-                buffer[0].dwSize = std::mem::size_of::<RASCONNW>() as u32;
-                let mut size = size;
-                if RasEnumConnectionsW(Some(buffer.as_mut_ptr()), &mut size, &mut count) == 0 {
-                    for entry in buffer.iter().take(count as usize) {
-                        let name = entry.szEntryName;
-                        let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
-                        if let Ok(text) = String::from_utf16(&name[..end]) {
-                            if !text.is_empty() {
-                                list.push(Some(text));
-                            }
-                        }
-                    }
-                }
+        for name in active_ras_names() {
+            if !list.contains(&Some(name.clone())) {
+                list.push(Some(name));
             }
         }
         // Also include phonebook entries: WinINET keeps a proxy configuration for
@@ -70,13 +108,15 @@ mod imp {
         let mut size: u32 = 0;
         let mut count: u32 = 0;
         unsafe {
-            if RasEnumEntriesW(PCWSTR::null(), PCWSTR::null(), None, &mut size, &mut count) == 0
-                && size > 0
-            {
+            let code = RasEnumEntriesW(PCWSTR::null(), PCWSTR::null(), None, &mut size, &mut count);
+            if (code == 0 || code == RAS_ERROR_BUFFER_TOO_SMALL) && size > 0 {
                 let entries = size as usize / std::mem::size_of::<RASENTRYNAMEW>() + 1;
                 let mut buffer: Vec<RASENTRYNAMEW> = vec![RASENTRYNAMEW::default(); entries];
-                buffer[0].dwSize = std::mem::size_of::<RASENTRYNAMEW>() as u32;
+                for item in buffer.iter_mut() {
+                    item.dwSize = std::mem::size_of::<RASENTRYNAMEW>() as u32;
+                }
                 let mut size = size;
+                let mut count = 0u32;
                 if RasEnumEntriesW(
                     PCWSTR::null(),
                     PCWSTR::null(),
@@ -203,8 +243,18 @@ mod imp {
 
     /// True when *any* connection WinINET knows about is still proxied.
     pub fn effective_proxy_on() -> bool {
+        let active = active_ras_names();
         let mut any = false;
         for connection in active_connections() {
+            if let Some(name) = connection.as_deref() {
+                // Inactive phonebook entries can keep a stale WinINET proxy value
+                // that cannot be cleared until the profile is dialed in. They
+                // cannot carry traffic right now, so ignore them instead of
+                // letting the VPN-mode guard spin on them forever.
+                if !active.iter().any(|item| item.eq_ignore_ascii_case(name)) {
+                    continue;
+                }
+            }
             if let Some(flags) = query_flags(connection.as_deref()) {
                 if flags & PROXY_TYPE_PROXY != 0 {
                     any = true;
@@ -226,16 +276,50 @@ mod imp {
         drop(key);
 
         let proxied = enable == 1;
-        let mut errors = Vec::new();
+        let mut lan_error: Option<String> = None;
+        let mut stale_errors: Vec<String> = Vec::new();
         for connection in active_connections() {
             if let Err(e) = set_options(connection.as_deref(), proxied, server) {
-                errors.push(format!("{:?}: {e}", connection));
+                match connection {
+                    None => lan_error = Some(format!("LAN: {e}")),
+                    Some(name) => stale_errors.push(format!("{name}: {e}")),
+                }
             }
         }
-        if errors.is_empty() {
-            Ok(())
+        static LAST_CONN_ERROR: std::sync::OnceLock<std::sync::Mutex<String>> =
+            std::sync::OnceLock::new();
+        if stale_errors.is_empty() {
+            if let Ok(mut guard) = LAST_CONN_ERROR
+                .get_or_init(|| std::sync::Mutex::new(String::new()))
+                .lock()
+            {
+                guard.clear();
+            }
         } else {
-            Err(errors.join("；"))
+            let summary = stale_errors.join("；");
+            let changed = match LAST_CONN_ERROR
+                .get_or_init(|| std::sync::Mutex::new(String::new()))
+                .lock()
+            {
+                Ok(mut guard) => {
+                    if *guard == summary {
+                        false
+                    } else {
+                        *guard = summary.clone();
+                        true
+                    }
+                }
+                Err(_) => true,
+            };
+            if changed {
+                crate::state::app_log(&format!(
+                    "proxy apply: ignored unreachable connection errors ({summary})"
+                ));
+            }
+        }
+        match lan_error {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -416,6 +500,12 @@ mod imp {
 
 pub use imp::{apply, get_system_proxy};
 
+/// True when Windows currently reports an active RAS/VPN connection.
+#[cfg(windows)]
+pub fn has_active_ras_connection() -> bool {
+    imp::has_active_ras_connection()
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ProxyRecovery {
     pub attempted: bool,
@@ -555,8 +645,15 @@ pub fn set_system_proxy(store: &mut Store, enabled: bool, core_up: bool) -> Resu
             return Err(e);
         }
         let _ = store.save();
-        std::thread::sleep(std::time::Duration::from_millis(1200));
-        if !is_on(store) {
+        let mut applied = false;
+        for _ in 0..2 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            applied = is_on(store);
+            if !applied {
+                break;
+            }
+        }
+        if !applied {
             if captured_now {
                 store.data.original_proxy = None;
                 let _ = store.save();

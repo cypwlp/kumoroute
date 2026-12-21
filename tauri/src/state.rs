@@ -8,27 +8,37 @@ use serde::{Deserialize, Serialize};
 
 pub const APP_NAME: &str = "KumoRoute";
 pub const LEGACY_APP_NAME: &str = "MyClash";
-pub const APP_VERSION: &str = "0.8.11";
+pub const APP_VERSION: &str = "0.8.12";
 pub const SUB_UA: &str = concat!("KumoRoute/", env!("CARGO_PKG_VERSION"));
 pub const TEST_URL: &str = "https://cp.cloudflare.com/generate_204";
 
 pub const BUILTIN_CONFIG: &str = "mode: rule\nlog-level: info\nproxies: []\nrules:\n  - MATCH,DIRECT\n";
 
 pub fn data_dir() -> PathBuf {
-    let d = if let Some(path) = std::env::var_os("KUMOROUTE_DATA_DIR") {
-        PathBuf::from(path)
-    } else {
-        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        let d = base.join(APP_NAME);
-        let legacy = base.join(LEGACY_APP_NAME);
-        if !d.exists() && legacy.is_dir() {
-            let _ = fs::rename(&legacy, &d);
-        }
-        d
-    };
-    let _ = fs::create_dir_all(d.join("profiles"));
-    let _ = fs::create_dir_all(d.join("logs"));
-    d
+    // Resolve the directory once per process: every caller only needs the path,
+    // and repeating the env lookup plus create_dir_all syscalls on hot paths
+    // (app_log, log polling, get_state) adds up. Callers must set
+    // KUMOROUTE_DATA_DIR before the first call (normal launch passes it via the
+    // environment; the self-test entry point sets it explicitly).
+    static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+    DATA_DIR
+        .get_or_init(|| {
+            let d = if let Some(path) = std::env::var_os("KUMOROUTE_DATA_DIR") {
+                PathBuf::from(path)
+            } else {
+                let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+                let d = base.join(APP_NAME);
+                let legacy = base.join(LEGACY_APP_NAME);
+                if !d.exists() && legacy.is_dir() {
+                    let _ = fs::rename(&legacy, &d);
+                }
+                d
+            };
+            let _ = fs::create_dir_all(d.join("profiles"));
+            let _ = fs::create_dir_all(d.join("logs"));
+            d
+        })
+        .clone()
 }
 
 static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -62,6 +72,13 @@ fn core_name() -> &'static str {
 }
 
 pub fn core_binary() -> Option<PathBuf> {
+    // The binary location does not move while the app is running; cache a hit
+    // used by get_state and ensure_geo_files, but retry misses so a core binary
+    // installed after startup can still be found.
+    static CORE_BINARY: OnceLock<Option<PathBuf>> = OnceLock::new();
+    if let Some(found) = CORE_BINARY.get() {
+        return found.clone();
+    }
     let name = core_name();
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(exe_dir) = std::env::current_exe()
@@ -76,13 +93,11 @@ pub fn core_binary() -> Option<PathBuf> {
     if let Some(dev) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
         dirs.push(dev.join("client").join("core"));
     }
-    for d in dirs {
-        let p = d.join(name);
-        if p.is_file() {
-            return Some(p);
-        }
+    let found = dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file());
+    if found.is_some() {
+        let _ = CORE_BINARY.set(found.clone());
     }
-    None
+    found
 }
 
 pub fn now() -> String {
@@ -172,13 +187,20 @@ pub fn write_crash(kind: &str, detail: &str) {
 }
 
 pub fn app_log(msg: &str) {
+    const MAX_LOG_BYTES: u64 = 1024 * 1024;
+    let dir = data_dir().join("logs");
+    let path = dir.join("app.log");
     let line = format!("[{}] {msg}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    if fs::metadata(&path).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false) {
+        let backup = dir.join("app.1.log");
+        let _ = fs::remove_file(&backup);
+        let _ = fs::rename(&path, &backup);
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(data_dir().join("logs").join("app.log"))
+        .open(&path)
     {
-        use std::io::Write;
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -320,6 +342,66 @@ pub struct Profiles {
     pub entries: Vec<Entry>,
 }
 
+/// Run a command with piped stdio and a hard timeout.
+///
+/// Stdout/stderr are drained on helper threads so a chatty child can never
+/// deadlock on a full pipe buffer, and the child is killed and reaped when it
+/// outlives `timeout`.
+pub fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("命令逾時（{} 秒）", timeout.as_secs().max(1)));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待命令失敗：{e}"));
+            }
+        }
+    };
+    let stdout = stdout_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 impl Profiles {
     pub fn load(store: &mut Store) -> Self {
         Self::load_from(data_dir().join("profiles"), store)
@@ -435,11 +517,16 @@ impl Profiles {
         Ok(entry)
     }
 
-    pub fn add_remote(&mut self, url: &str, name: &str) -> Result<Entry, String> {
+    pub fn fetch_remote(url: &str) -> Result<String, String> {
         let url = url.trim();
         Self::validate_remote_url(url)?;
         let text = Self::fetch(url)?;
         Self::validate(&text)?;
+        Ok(text)
+    }
+
+    pub fn register_remote(&mut self, url: &str, name: &str, text: &str) -> Result<Entry, String> {
+        let url = url.trim();
         let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
         let name = if name.trim().is_empty() {
             url::Url::parse(url)
@@ -456,7 +543,12 @@ impl Profiles {
             url: url.to_string(),
             updated_at: now(),
         };
-        self.register_entry(entry, &text)
+        self.register_entry(entry, text)
+    }
+
+    pub fn add_remote(&mut self, url: &str, name: &str) -> Result<Entry, String> {
+        let text = Self::fetch_remote(url)?;
+        self.register_remote(url, name, &text)
     }
 
     pub fn add_local(&mut self, src: &str) -> Result<Entry, String> {
@@ -482,8 +574,7 @@ impl Profiles {
         self.root.join(format!("{id}.yaml.bak"))
     }
 
-    fn apply_remote_text(&mut self, id: &str, text: &str) -> Result<(), String> {
-        Self::validate(text)?;
+    pub fn apply_remote_validated_text(&mut self, id: &str, text: &str) -> Result<(), String> {
         let entry = self.get(id).cloned().ok_or("找不到該訂閱")?;
         if entry.kind != "remote" || entry.url.is_empty() {
             return Err("只有遠端訂閱可以更新".into());
@@ -509,14 +600,24 @@ impl Profiles {
         Ok(())
     }
 
-    pub fn update(&mut self, id: &str) -> Result<(), String> {
+    pub fn apply_remote_text(&mut self, id: &str, text: &str) -> Result<(), String> {
+        Self::validate(text)?;
+        self.apply_remote_validated_text(id, text)
+    }
+
+    pub fn update_url(&self, id: &str) -> Result<String, String> {
         let entry = self.get(id).cloned().ok_or("找不到該訂閱")?;
         if entry.kind != "remote" || entry.url.is_empty() {
             return Err("只有遠端訂閱可以更新".into());
         }
         Self::validate_remote_url(&entry.url)?;
-        let text = Self::fetch(&entry.url)?;
-        self.apply_remote_text(id, &text)
+        Ok(entry.url)
+    }
+
+    pub fn update(&mut self, id: &str) -> Result<(), String> {
+        let url = self.update_url(id)?;
+        let text = Self::fetch_remote(&url)?;
+        self.apply_remote_validated_text(id, &text)
     }
 
     pub fn rollback_to(&mut self, id: &str, previous: &Entry) -> Result<(), String> {
@@ -551,14 +652,14 @@ impl Profiles {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            let output = std::process::Command::new("powershell.exe")
+            let mut command = std::process::Command::new("powershell.exe");
+            command
                 .args([
                     "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
                     "(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | Measure-Object).Count",
                 ])
-                .creation_flags(0x0800_0000)
-                .output();
-            return output
+                .creation_flags(0x0800_0000);
+            return run_command_with_timeout(&mut command, std::time::Duration::from_secs(6))
                 .ok()
                 .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok())
                 .unwrap_or(1) > 0;
@@ -567,6 +668,36 @@ impl Profiles {
         {
             true
         }
+    }
+
+    /// Cached IPv6 default-route probe for runtime config generation.
+    ///
+    /// Each uncached check spawns PowerShell on Windows, so this never blocks
+    /// a reload/restart: it returns the last known answer (`true` on a cold
+    /// start) and refreshes the cache on a background thread. Diagnostics keep
+    /// calling the uncached version to report current state.
+    pub fn ipv6_route_available_cached() -> bool {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+        static CACHE: OnceLock<std::sync::Mutex<Option<(std::time::Instant, bool)>>> = OnceLock::new();
+        static REFRESHING: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        let cached = cache.lock().ok().and_then(|guard| *guard);
+        if let Some((checked_at, value)) = cached {
+            if checked_at.elapsed() < TTL {
+                return value;
+            }
+        }
+        if !REFRESHING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            std::thread::spawn(move || {
+                let value = Profiles::ipv6_route_available();
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some((std::time::Instant::now(), value));
+                }
+                REFRESHING.store(false, std::sync::atomic::Ordering::Release);
+            });
+        }
+        cached.map(|(_, value)| value).unwrap_or(true)
     }
 
     pub fn build_runtime(&self, store: &Store) -> Result<PathBuf, String> {
@@ -604,7 +735,7 @@ impl Profiles {
         if !m.contains_key(serde_yaml::Value::String("tcp-concurrent".into())) {
             set(m, "tcp-concurrent", true.into());
         }
-        if store.data.force_disable_ipv6 || (!m.contains_key(serde_yaml::Value::String("ipv6".into())) && !Self::ipv6_route_available()) {
+        if store.data.force_disable_ipv6 || (!m.contains_key(serde_yaml::Value::String("ipv6".into())) && !Self::ipv6_route_available_cached()) {
             set(m, "ipv6", false.into());
         }
         if store.data.dns_mode == "backup" {

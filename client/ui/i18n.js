@@ -604,9 +604,22 @@
     const m = src.match(/^(\s*)([\s\S]*?)(\s*)$/);
     return m ? m[1] + out + m[3] : out;
   }
+  const TRANSLATION_CACHE = new Map();
+  const TRANSLATION_CACHE_LIMIT = 4096;
+  function cacheTranslation(key, value) {
+    if (TRANSLATION_CACHE.size >= TRANSLATION_CACHE_LIMIT) TRANSLATION_CACHE.clear();
+    TRANSLATION_CACHE.set(key, value);
+    return value;
+  }
   function translate(src, target = active) {
     const text = String(src ?? "");
     if (!text || target === "zh-Hant") return text;
+    const cacheKey = target + "\u0000" + text;
+    const cached = TRANSLATION_CACHE.get(cacheKey);
+    if (cached !== undefined) return cached;
+    return cacheTranslation(cacheKey, translateUncached(text, target));
+  }
+  function translateUncached(text, target) {
     const lead = text.match(/^(\s*)([\s\S]*?)(\s*)$/);
     if (!lead) return text;
     const body = lead[2];

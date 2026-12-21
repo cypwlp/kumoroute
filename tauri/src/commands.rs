@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ use tauri::State;
 
 use crate::core::{self, Core};
 use crate::proxy::{self, ProxyRecovery};
-use crate::state::{data_dir, Entry, Profiles, Store, APP_VERSION, SUB_UA, TEST_URL};
+use crate::state::{data_dir, run_command_with_timeout, Entry, Profiles, Store, APP_VERSION, SUB_UA, TEST_URL};
 
 #[cfg(windows)]
 use windows::core::{PCWSTR, PWSTR};
@@ -81,6 +81,89 @@ pub struct AppState {
 }
 
 pub type Shared = Mutex<AppState>;
+
+static SUBSCRIPTION_AUTO_UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct SubscriptionAutoUpdateGuard;
+
+impl Drop for SubscriptionAutoUpdateGuard {
+    fn drop(&mut self) {
+        SUBSCRIPTION_AUTO_UPDATE_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+type VpnSnapshotResult = Result<(Vec<Value>, Value), String>;
+
+const VPN_SNAPSHOT_TTL: Duration = Duration::from_secs(5);
+const EGRESS_TTL: Duration = Duration::from_secs(20);
+const EGRESS_FAILURE_TTL: Duration = Duration::from_secs(4);
+
+/// Serializes RAS dial/disconnect/mode-switch operations without touching the
+/// shared `AppState` mutex, so reads (`get_state`, `get_live`, ...) never block
+/// behind a slow VPN dial or disconnect.
+fn vpn_op_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn vpn_snapshot_cache() -> &'static Mutex<Option<(Instant, VpnSnapshotResult)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, VpnSnapshotResult)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn vpn_snapshot_flight() -> &'static Mutex<()> {
+    static FLIGHT: OnceLock<Mutex<()>> = OnceLock::new();
+    FLIGHT.get_or_init(|| Mutex::new(()))
+}
+
+fn invalidate_vpn_cache() {
+    if let Ok(mut guard) = vpn_snapshot_cache().lock() {
+        *guard = None;
+    }
+}
+
+fn cached_vpn_snapshot() -> Option<VpnSnapshotResult> {
+    let cache = vpn_snapshot_cache();
+    let guard = cache.lock().ok()?;
+    let (fetched_at, result) = guard.as_ref()?;
+    if fetched_at.elapsed() < VPN_SNAPSHOT_TTL {
+        Some(result.clone())
+    } else {
+        None
+    }
+}
+
+fn egress_cache() -> &'static Mutex<Option<(Instant, Value)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn egress_flight() -> &'static Mutex<()> {
+    static FLIGHT: OnceLock<Mutex<()>> = OnceLock::new();
+    FLIGHT.get_or_init(|| Mutex::new(()))
+}
+
+fn cached_egress() -> Option<Value> {
+    let cache = egress_cache();
+    let guard = cache.lock().ok()?;
+    let (checked_at, value) = guard.as_ref()?;
+    let ttl = if value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        EGRESS_TTL
+    } else {
+        EGRESS_FAILURE_TTL
+    };
+    if checked_at.elapsed() < ttl {
+        Some(value.clone())
+    } else {
+        None
+    }
+}
+
+fn invalidate_egress_cache() {
+    if let Ok(mut guard) = egress_cache().lock() {
+        *guard = None;
+    }
+}
 
 fn ok() -> Value {
     json!({"ok": true})
@@ -234,10 +317,10 @@ fn vpn_tunnel(value: &str) -> Option<&'static str> {
 }
 
 fn vpn_profile_command(script: &str) -> Result<(), String> {
-    let output = hidden_command("powershell.exe")
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &format!("$ErrorActionPreference='Stop'; {script}")])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let full = format!("$ErrorActionPreference='Stop'; {script}");
+    let mut command = hidden_command("powershell.exe");
+    command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", full.as_str()]);
+    let output = run_command_with_timeout(&mut command, Duration::from_secs(12))?;
     if output.status.success() {
         return Ok(());
     }
@@ -394,10 +477,12 @@ fn test_ipv6_connectivity() -> bool {
 }
 
 fn system_dns_servers() -> Vec<String> {
-    let output = hidden_command("powershell.exe")
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-            "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ServerAddresses -Unique"])
-        .output();
+    let mut command = hidden_command("powershell.exe");
+    command.args([
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+        "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ServerAddresses -Unique",
+    ]);
+    let output = run_command_with_timeout(&mut command, Duration::from_secs(8));
     let mut values: Vec<String> = output
         .ok()
         .map(|out| String::from_utf8_lossy(&out.stdout).lines().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect())
@@ -429,41 +514,65 @@ fn probe_http(proxy_url: Option<&str>, timeout_secs: u64) -> Value {
 /// Browsers follow the WinINET proxy, so when it is still enabled we measure the
 /// egress through mihomo (that is the path users see); otherwise we measure the
 /// plain system route and label it VPN or direct.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn detect_egress(state: State<'_, Shared>) -> Value {
-    let (port, proxy_on) = {
+    if let Some(cached) = cached_egress() {
+        return cached;
+    }
+    let flight = egress_flight();
+    let _flight_guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = cached_egress() {
+        return cached;
+    }
+    let port = {
         let s = state.lock().unwrap_or_else(|e| e.into_inner());
-        (s.store.data.mixed_port, proxy::any_proxy_on())
+        s.store.data.mixed_port
     };
+    let proxy_on = proxy::any_proxy_on();
     let started = Instant::now();
-    let paths: Vec<(&str, Option<String>)> = if proxy_on {
-        vec![
-            ("proxy", Some(format!("http://127.0.0.1:{port}"))),
-            ("direct", None),
-        ]
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let (proxy_trace, direct_trace) = if proxy_on {
+        // Measure the proxy and direct paths at the same time so a blocked
+        // proxy cannot double the worst-case wait.
+        std::thread::scope(|scope| {
+            let proxy_handle = scope.spawn(|| fetch_trace(Some(proxy_url.as_str()), 4));
+            let direct_handle = scope.spawn(|| fetch_trace(None, 4));
+            (
+                proxy_handle.join().ok().flatten(),
+                direct_handle.join().ok().flatten(),
+            )
+        })
     } else {
-        vec![("direct", None)]
+        (None, fetch_trace(None, 4))
     };
-    for (kind, proxy_url) in paths {
-        if let Some(trace) = fetch_trace(proxy_url.as_deref(), 8) {
-            let vpn_up = vpn_is_connected();
+    let outcome = if let Some(trace) = proxy_trace {
+        Some(("proxy", trace))
+    } else {
+        direct_trace.map(|trace| ("direct", trace))
+    };
+    let value = match outcome {
+        Some((kind, trace)) => {
             let via = if kind == "proxy" {
                 "proxy"
-            } else if vpn_up {
+            } else if vpn_is_connected() {
                 "vpn"
             } else {
                 "direct"
             };
-            return json!({
+            json!({
                 "ok": true,
                 "ip": trace.0,
                 "country": trace.1,
                 "via": via,
                 "latency_ms": started.elapsed().as_millis() as u64,
-            });
+            })
         }
+        None => json!({"ok": false, "error": "無法取得出口資訊", "via": "unknown"}),
+    };
+    if let Ok(mut guard) = egress_cache().lock() {
+        *guard = Some((Instant::now(), value.clone()));
     }
-    json!({"ok": false, "error": "無法取得出口資訊", "via": "unknown"})
+    value
 }
 
 fn fetch_trace(proxy_url: Option<&str>, timeout_secs: u64) -> Option<(String, String)> {
@@ -489,13 +598,7 @@ fn fetch_trace(proxy_url: Option<&str>, timeout_secs: u64) -> Option<(String, St
 
 #[cfg(windows)]
 fn vpn_is_connected() -> bool {
-    vpn_snapshot()
-        .map(|(items, _)| {
-            items
-                .iter()
-                .any(|item| item.get("connected").and_then(Value::as_bool).unwrap_or(false))
-        })
-        .unwrap_or(false)
+    proxy::has_active_ras_connection()
 }
 
 #[cfg(not(windows))]
@@ -533,6 +636,9 @@ fn apply_network_mode(s: &mut AppState) -> Value {
     }
 
     let sys_proxy = proxy::any_proxy_on();
+    if changed {
+        invalidate_egress_cache();
+    }
     json!({
         "ok": error.is_empty(),
         "mode": mode,
@@ -549,7 +655,7 @@ pub fn reconcile_now(s: &mut AppState) -> Value {
     apply_network_mode(s)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reconcile_network(state: State<'_, Shared>) -> Value {
     let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
     apply_network_mode(&mut s)
@@ -651,10 +757,12 @@ fn fetch_egress_ip(proxy_url: Option<&str>) -> String {
 }
 
 fn doh_template_count() -> u64 {
-    hidden_command("powershell.exe")
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-            "(Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue | Measure-Object).Count"])
-        .output()
+    let mut command = hidden_command("powershell.exe");
+    command.args([
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+        "(Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue | Measure-Object).Count",
+    ]);
+    run_command_with_timeout(&mut command, Duration::from_secs(8))
         .ok()
         .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse().ok())
         .unwrap_or(0)
@@ -735,11 +843,14 @@ fn grouped_network_issues(lines: &[String]) -> Vec<Value> {
 }
 
 fn vpn_ras_disconnect(name: &str) -> bool {
-    hidden_command("rasdial.exe")
-        .args([name, "/disconnect"])
-        .output()
+    let mut command = hidden_command("rasdial.exe");
+    command.args([name, "/disconnect"]);
+    let ok = run_command_with_timeout(&mut command, Duration::from_secs(10))
         .map(|output| output.status.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    invalidate_vpn_cache();
+    invalidate_egress_cache();
+    ok
 }
 
 #[cfg(windows)]
@@ -765,13 +876,29 @@ fn vpn_ras_dial(_name: &str, _username: &str, _password: &str) -> Result<(), (u3
     Err((0, "Windows VPN 僅支援 Windows".into()))
 }
 
-fn vpn_snapshot() -> Result<(Vec<Value>, Value), String> {
+fn vpn_snapshot() -> VpnSnapshotResult {
+    if let Some(cached) = cached_vpn_snapshot() {
+        return cached;
+    }
+    let flight = vpn_snapshot_flight();
+    let _flight_guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = cached_vpn_snapshot() {
+        return cached;
+    }
+    let result = vpn_snapshot_uncached();
+    if let Ok(mut guard) = vpn_snapshot_cache().lock() {
+        *guard = Some((Instant::now(), result.clone()));
+    }
+    result
+}
+
+fn vpn_snapshot_uncached() -> VpnSnapshotResult {
     if std::env::consts::OS != "windows" {
         return Ok((Vec::new(), json!({"allow_metered": true, "allow_roaming": true})));
     }
-    let output = hidden_command("powershell.exe")
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", VPN_POWERSHELL_SCRIPT])
-        .output()
+    let mut command = hidden_command("powershell.exe");
+    command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", VPN_POWERSHELL_SCRIPT]);
+    let output = run_command_with_timeout(&mut command, Duration::from_secs(10))
         .map_err(|e| format!("讀取 Windows VPN 失敗：{e}"))?;
     let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if raw.is_empty() {
@@ -869,13 +996,48 @@ pub fn cleanup(state: &Shared) {
     s.core.stop();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_state(state: State<'_, Shared>) -> Value {
-    let mut s = state.lock().unwrap();
-    let proxy_recovery = s.proxy_recovery.take();
-    let port = s.store.data.controller_port;
-    let running = core::is_up(port);
-    let mut mode = s.store.data.mode.clone();
+    // Snapshot everything under the lock, then talk to the core without holding
+    // the global AppState mutex (which blocks UI actions while the core is slow).
+    let (
+        proxy_recovery,
+        port,
+        mut mode,
+        sys_proxy,
+        network_mode,
+        subscription_update_hours,
+        last_subscription_update,
+        mixed_port,
+        active,
+        profiles,
+    ) = {
+        let mut s = state.lock().unwrap();
+        let proxy_recovery = s.proxy_recovery.take();
+        let port = s.store.data.controller_port;
+        let mode = s.store.data.mode.clone();
+        let sys_proxy = proxy::is_on(&s.store);
+        let network_mode = s.store.data.network_mode.clone();
+        let subscription_update_hours = s.store.data.subscription_update_hours;
+        let last_subscription_update = s.store.data.last_subscription_update.clone();
+        let mixed_port = s.store.data.mixed_port;
+        let active = s.profiles.active_entry(&s.store);
+        let profiles = s.profiles.entries.clone();
+        (
+            proxy_recovery,
+            port,
+            mode,
+            sys_proxy,
+            network_mode,
+            subscription_update_hours,
+            last_subscription_update,
+            mixed_port,
+            active,
+            profiles,
+        )
+    };
+    let core_version = core::version(port);
+    let running = core_version.is_some();
     if running {
         if let Ok(cfg) = core::api("GET", port, "/configs", None, 4) {
             if let Some(m) = cfg.get("mode").and_then(|v| v.as_str()) {
@@ -883,20 +1045,19 @@ pub fn get_state(state: State<'_, Shared>) -> Value {
             }
         }
     }
-    let active = s.profiles.active_entry(&s.store);
     json!({
         "app_version": APP_VERSION,
-        "core_version": if running { core::version(port) } else { None },
+        "core_version": core_version,
         "running": running,
-        "sys_proxy": proxy::is_on(&s.store),
-        "network_mode": s.store.data.network_mode.clone(),
-        "subscription_update_hours": s.store.data.subscription_update_hours,
-        "last_subscription_update": s.store.data.last_subscription_update.clone(),
+        "sys_proxy": sys_proxy,
+        "network_mode": network_mode,
+        "subscription_update_hours": subscription_update_hours,
+        "last_subscription_update": last_subscription_update,
         "mode": mode,
-        "mixed_port": s.store.data.mixed_port,
+        "mixed_port": mixed_port,
         "controller_port": port,
         "active_profile": public_entry(&active),
-        "profiles": s.profiles.entries.iter().map(public_entry).collect::<Vec<_>>(),
+        "profiles": profiles.iter().map(public_entry).collect::<Vec<_>>(),
         "data_dir": data_dir().to_string_lossy(),
         "core_found": crate::state::core_binary().is_some(),
         "test_url": TEST_URL,
@@ -904,7 +1065,7 @@ pub fn get_state(state: State<'_, Shared>) -> Value {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn start_core(state: State<'_, Shared>) -> Value {
     let mut s = state.lock().unwrap();
     match do_start(&mut *s) {
@@ -913,7 +1074,7 @@ pub fn start_core(state: State<'_, Shared>) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn stop_core(state: State<'_, Shared>) -> Value {
     let mut s = state.lock().unwrap();
     let port = s.store.data.controller_port;
@@ -924,15 +1085,17 @@ pub fn stop_core(state: State<'_, Shared>) -> Value {
     ok()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_mode(state: State<'_, Shared>, mode: String) -> Value {
     if !["rule", "global", "direct"].contains(&mode.as_str()) {
         return err("無效的模式");
     }
-    let mut s = state.lock().unwrap();
-    s.store.data.mode = mode.clone();
-    let _ = s.store.save();
-    let port = s.store.data.controller_port;
+    let port = {
+        let mut s = state.lock().unwrap();
+        s.store.data.mode = mode.clone();
+        let _ = s.store.save();
+        s.store.data.controller_port
+    };
     if core::is_up(port) {
         if let Err(e) = core::api("PATCH", port, "/configs", Some(json!({"mode": mode})), 6) {
             return err(e);
@@ -941,25 +1104,46 @@ pub fn set_mode(state: State<'_, Shared>, mode: String) -> Value {
     ok()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_system_proxy(state: State<'_, Shared>, enabled: bool) -> Value {
-    let mut s = state.lock().unwrap();
-    let port = s.store.data.controller_port;
+    let port = {
+        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        s.store.data.controller_port
+    };
     let mut up = core::is_up(port);
     if enabled && !up {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = do_start(&mut *s) {
             return err(format!("核心啟動失敗：{e}"));
         }
         up = true;
     }
-    match proxy::set_system_proxy(&mut s.store, enabled, up) {
+    let (result, mixed_port) = {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        let result = proxy::set_system_proxy(&mut s.store, enabled, up);
+        let mixed_port = s.store.data.mixed_port;
+        (result, mixed_port)
+    };
+    invalidate_egress_cache();
+    match result {
         Ok(on) => {
             if enabled {
-                let validation = probe_http(Some(&format!("http://127.0.0.1:{}", s.store.data.mixed_port)), 8);
+                let validation = probe_http(Some(&format!("http://127.0.0.1:{mixed_port}")), 8);
                 if !validation.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                    let port = s.store.data.controller_port;
-                    let rollback = proxy::set_system_proxy(&mut s.store, false, core::is_up(port));
+                    let port = {
+                        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+                        s.store.data.controller_port
+                    };
+                    let rollback_up = core::is_up(port);
+                    let rollback = {
+                        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                        proxy::set_system_proxy(&mut s.store, false, rollback_up)
+                    };
                     let restored = rollback.is_ok();
+                    let sys_proxy = {
+                        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+                        proxy::is_on(&s.store)
+                    };
                     return json!({
                         "ok": false,
                         "error": if restored {
@@ -967,7 +1151,7 @@ pub fn set_system_proxy(state: State<'_, Shared>, enabled: bool) -> Value {
                         } else {
                             "系統代理已開啟，但實際連線驗證失敗，且自動恢復失敗，請檢查系統代理設定。"
                         },
-                        "sys_proxy": proxy::is_on(&s.store),
+                        "sys_proxy": sys_proxy,
                         "validation": validation,
                         "rolled_back": restored,
                         "rollback_error": rollback.err().unwrap_or_default()
@@ -1020,10 +1204,9 @@ fn proxy_last_delay_info(proxy: &Value) -> Option<(String, u64)> {
     candidates.into_iter().max_by(|a, b| a.0.cmp(&b.0))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_proxy_groups(state: State<'_, Shared>) -> Value {
-    let s = state.lock().unwrap();
-    let port = s.store.data.controller_port;
+    let port = { state.lock().unwrap().store.data.controller_port };
     if !core::is_up(port) {
         return json!({"ok": true, "groups": []});
     }
@@ -1031,9 +1214,11 @@ pub fn get_proxy_groups(state: State<'_, Shared>) -> Value {
         Ok(d) => d,
         Err(e) => return json!({"ok": false, "error": e, "groups": []}),
     };
-    let proxies = data.get("proxies").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let Some(proxies) = data.get("proxies").and_then(|v| v.as_object()) else {
+        return json!({"ok": true, "groups": []});
+    };
     let mut groups: Vec<Value> = Vec::new();
-    for (name, p) in &proxies {
+    for (name, p) in proxies {
         let t = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if !["Selector", "URLTest", "Fallback", "LoadBalance", "Relay"].contains(&t) {
             continue;
@@ -1073,7 +1258,7 @@ pub fn get_proxy_groups(state: State<'_, Shared>) -> Value {
     json!({"ok": true, "groups": groups})
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn test_node_delay(state: State<'_, Shared>, name: String) -> Value {
     let name = name.trim().to_string();
     if name.is_empty() {
@@ -1091,10 +1276,9 @@ pub fn test_node_delay(state: State<'_, Shared>, name: String) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn select_proxy(state: State<'_, Shared>, group: String, name: String) -> Value {
-    let s = state.lock().unwrap();
-    let port = s.store.data.controller_port;
+    let port = { state.lock().unwrap().store.data.controller_port };
     let path = format!("/proxies/{}", urlencoding::encode(&group));
     match core::api("PUT", port, &path, Some(json!({"name": name})), 6) {
         Ok(_) => ok(),
@@ -1102,7 +1286,7 @@ pub fn select_proxy(state: State<'_, Shared>, group: String, name: String) -> Va
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn test_group_delay(state: State<'_, Shared>, group: String) -> Value {
     let port = { state.lock().unwrap().store.data.controller_port };
     let path = format!(
@@ -1116,10 +1300,14 @@ pub fn test_group_delay(state: State<'_, Shared>, group: String) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_subscription(state: State<'_, Shared>, url: String, name: String) -> Value {
+    let text = match Profiles::fetch_remote(&url) {
+        Ok(text) => text,
+        Err(e) => return err(e),
+    };
     let mut s = state.lock().unwrap();
-    match s.profiles.add_remote(&url, &name) {
+    match s.profiles.register_remote(&url, &name, &text) {
         Ok(entry) => {
             s.store.data.active_profile = entry.id.clone();
             let _ = s.store.save();
@@ -1132,7 +1320,7 @@ pub fn add_subscription(state: State<'_, Shared>, url: String, name: String) -> 
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_subscription_auto_update(state: State<'_, Shared>, hours: u64) -> Value {
     if ![0, 6, 12, 24].contains(&hours) {
         return err("無效的自動更新間隔");
@@ -1145,32 +1333,65 @@ pub fn set_subscription_auto_update(state: State<'_, Shared>, hours: u64) -> Val
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn subscription_auto_update(state: State<'_, Shared>, force: bool) -> Value {
-    let mut s = state.lock().unwrap();
-    let hours = s.store.data.subscription_update_hours;
-    if hours == 0 {
-        return json!({"ok": true, "skipped": true, "reason": "disabled", "updated": 0, "failed": []});
+    if SUBSCRIPTION_AUTO_UPDATE_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return json!({"ok": true, "skipped": true, "reason": "busy", "updated": 0, "failed": []});
     }
-    if !force && !s.store.data.last_subscription_update.is_empty() {
-        if let Ok(last) = chrono::DateTime::parse_from_rfc3339(&s.store.data.last_subscription_update) {
-            if chrono::Local::now().signed_duration_since(last).num_seconds() < (hours as i64 * 3600) {
-                return json!({"ok": true, "skipped": true, "reason": "not_due", "updated": 0, "failed": []});
+    let _guard = SubscriptionAutoUpdateGuard;
+    let (remotes, had_remotes) = {
+        let s = state.lock().unwrap();
+        let hours = s.store.data.subscription_update_hours;
+        if hours == 0 {
+            return json!({"ok": true, "skipped": true, "reason": "disabled", "updated": 0, "failed": []});
+        }
+        if !force && !s.store.data.last_subscription_update.is_empty() {
+            if let Ok(last) = chrono::DateTime::parse_from_rfc3339(&s.store.data.last_subscription_update) {
+                if chrono::Local::now().signed_duration_since(last).num_seconds() < (hours as i64 * 3600) {
+                    return json!({"ok": true, "skipped": true, "reason": "not_due", "updated": 0, "failed": []});
+                }
             }
         }
+        let remotes = s
+            .profiles
+            .entries
+            .iter()
+            .filter(|e| e.kind == "remote")
+            .map(|e| (e.id.clone(), e.name.clone(), s.profiles.update_url(&e.id)))
+            .collect::<Vec<_>>();
+        let had_remotes = !remotes.is_empty();
+        (remotes, had_remotes)
+    };
+    let mut fetched = Vec::with_capacity(remotes.len());
+    for (id, name, url) in remotes {
+        let result = match url {
+            Ok(url) => Profiles::fetch_remote(&url),
+            Err(e) => Err(e),
+        };
+        fetched.push((id, name, result));
     }
-    let remotes = s.profiles.entries.iter().filter(|e| e.kind == "remote").map(|e| (e.id.clone(), e.name.clone())).collect::<Vec<_>>();
-    let had_remotes = !remotes.is_empty();
     let mut names = Vec::new();
     let mut failed = Vec::new();
     let mut previous_entries = Vec::new();
-    for (id, name) in remotes {
-        let previous = s.profiles.get(&id).cloned();
-        match s.profiles.update(&id) {
+    let mut s = state.lock().unwrap();
+    for (id, name, result) in fetched {
+        let text = match result {
+            Ok(text) => text,
+            Err(e) => {
+                failed.push(json!({"name": name, "error": e}));
+                continue;
+            }
+        };
+        let Some(previous) = s.profiles.get(&id).cloned() else {
+            failed.push(json!({"name": name, "error": "找不到該訂閱"}));
+            continue;
+        };
+        match s.profiles.apply_remote_validated_text(&id, &text) {
             Ok(_) => {
-                if let Some(previous) = previous {
-                    previous_entries.push((id, previous));
-                }
+                previous_entries.push((id, previous));
                 names.push(name);
             }
             Err(e) => failed.push(json!({"name": name, "error": e})),
@@ -1209,7 +1430,7 @@ pub fn subscription_auto_update(state: State<'_, Shared>, force: bool) -> Value 
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn import_profile(state: State<'_, Shared>) -> Value {
     let picked = rfd::FileDialog::new()
         .add_filter("Clash 配置", &["yaml", "yml"])
@@ -1232,11 +1453,26 @@ pub fn import_profile(state: State<'_, Shared>) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_profile(state: State<'_, Shared>, pid: String) -> Value {
+    let (previous, url) = {
+        let s = state.lock().unwrap();
+        let previous = s.profiles.get(&pid).cloned();
+        let url = match s.profiles.update_url(&pid) {
+            Ok(url) => url,
+            Err(e) => return err(e),
+        };
+        (previous, url)
+    };
+    let text = match Profiles::fetch_remote(&url) {
+        Ok(text) => text,
+        Err(e) => return err(e),
+    };
     let mut s = state.lock().unwrap();
-    let previous = s.profiles.get(&pid).cloned();
-    if let Err(e) = s.profiles.update(&pid) {
+    if s.profiles.get(&pid).is_none() {
+        return err("找不到該訂閱");
+    }
+    if let Err(e) = s.profiles.apply_remote_validated_text(&pid, &text) {
         return err(e);
     }
     if s.store.data.active_profile == pid {
@@ -1258,7 +1494,7 @@ pub fn update_profile(state: State<'_, Shared>, pid: String) -> Value {
     ok()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_profile(state: State<'_, Shared>, pid: String) -> Value {
     let mut s = state.lock().unwrap();
     let was_active = s.store.data.active_profile == pid;
@@ -1276,7 +1512,7 @@ pub fn delete_profile(state: State<'_, Shared>, pid: String) -> Value {
     ok()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_active_profile(state: State<'_, Shared>, pid: String) -> Value {
     let mut s = state.lock().unwrap();
     if s.profiles.get(&pid).is_none() {
@@ -1290,29 +1526,37 @@ pub fn set_active_profile(state: State<'_, Shared>, pid: String) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_live(state: State<'_, Shared>) -> Value {
-    let s = state.lock().unwrap();
-    let port = s.store.data.controller_port;
-    if !core::is_up(port) {
-        return json!({"running": false});
-    }
+    let port = {
+        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        s.store.data.controller_port
+    };
+    // Ask the core directly: an unreachable core already maps to
+    // `{"running": false}`, so a separate /version probe on every one-second
+    // poll only adds another HTTP round trip.
     match core::api("GET", port, "/connections", None, 5) {
         Ok(d) => {
-            let raw = d.get("connections").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            // Borrow the connections array instead of cloning the whole response
+            // on every one-second live poll.
+            let empty: Vec<Value> = Vec::new();
+            let raw = d.get("connections").and_then(|v| v.as_array()).unwrap_or(&empty);
             let connections: Vec<Value> = raw
                 .iter()
                 .map(|c| {
-                    let meta = c.get("metadata").cloned().unwrap_or_else(|| json!({}));
+                    let host = c
+                        .get("metadata")
+                        .and_then(|meta| {
+                            meta.get("host")
+                                .and_then(|v| v.as_str())
+                                .or_else(|| meta.get("destinationIP").and_then(|v| v.as_str()))
+                        })
+                        .unwrap_or("");
                     json!({
                         "id": c.get("id").and_then(|v| v.as_str()).unwrap_or(""),
                         "upload": c.get("upload").and_then(|v| v.as_u64()).unwrap_or(0),
                         "download": c.get("download").and_then(|v| v.as_u64()).unwrap_or(0),
-                        "host": meta
-                            .get("host")
-                            .and_then(|v| v.as_str())
-                            .or_else(|| meta.get("destinationIP").and_then(|v| v.as_str()))
-                            .unwrap_or(""),
+                        "host": host,
                         "rule": c.get("rule").and_then(|v| v.as_str()).unwrap_or(""),
                         "rulePayload": c.get("rulePayload").and_then(|v| v.as_str()).unwrap_or(""),
                         "chains": c.get("chains").cloned().unwrap_or_else(|| json!([])),
@@ -1331,7 +1575,7 @@ pub fn get_live(state: State<'_, Shared>) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_stats_export(format: String, content: String) -> Value {
     let ext = if format.eq_ignore_ascii_case("csv") { "csv" } else { "json" };
     let folder = dirs::download_dir()
@@ -1547,7 +1791,7 @@ fn apply_backup_payload(s: &mut AppState, payload: &Value) -> Result<(), String>
     s.store.save()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_backup(state: State<'_, Shared>) -> Value {
     let s = state.lock().unwrap();
     let folder = dirs::download_dir().or_else(|| dirs::home_dir().map(|p| p.join("Downloads"))).unwrap_or_else(data_dir);
@@ -1569,7 +1813,7 @@ pub fn export_backup(state: State<'_, Shared>) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn import_backup(state: State<'_, Shared>) -> Value {
     let Some(path) = rfd::FileDialog::new().add_filter("KumoRoute 備份", &["json"]).pick_file() else {
         return json!({"ok": false, "cancelled": true});
@@ -1606,12 +1850,12 @@ pub fn import_backup(state: State<'_, Shared>) -> Value {
     json!({"ok": true, "path": path.to_string_lossy(), "safety_backup": safety_path.to_string_lossy()})
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn check_update() -> Value {
     let github = ureq::get("https://api.github.com/repos/cypwlp/kumoroute/releases/latest")
         .set("User-Agent", SUB_UA)
         .set("Accept", "application/vnd.github+json")
-        .timeout(std::time::Duration::from_secs(12))
+        .timeout(std::time::Duration::from_secs(5))
         .call()
         .ok()
         .and_then(|r| r.into_json::<Value>().ok());
@@ -1619,7 +1863,7 @@ pub fn check_update() -> Value {
         Some(v) => v,
         None => match ureq::get(MIRROR_RELEASE_URL)
             .set("User-Agent", SUB_UA)
-            .timeout(std::time::Duration::from_secs(8))
+            .timeout(std::time::Duration::from_secs(4))
             .call()
         {
             Ok(response) => match response.into_json::<Value>() {
@@ -1815,7 +2059,7 @@ fn open_update_installer(path: &str) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn install_update(url: String, filename: String, sha256_url: String) -> Value {
     match download_update(&url, &filename, &sha256_url, None) {
         Ok(path) => json!({"ok": true, "path": path.to_string_lossy()}),
@@ -1823,7 +2067,7 @@ pub fn install_update(url: String, filename: String, sha256_url: String) -> Valu
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn start_update_download(
     state: State<'_, Shared>,
     url: String,
@@ -1858,7 +2102,7 @@ pub fn start_update_download(
     json!({"ok": true, "started": true, "status": initial_status})
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_download_status(state: State<'_, Shared>) -> Value {
     let download = {
         let s = state.lock().unwrap();
@@ -1867,7 +2111,7 @@ pub fn update_download_status(state: State<'_, Shared>) -> Value {
     json!({"ok": true, "status": download.snapshot()})
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn cancel_update_download(state: State<'_, Shared>) -> Value {
     let download = {
         let s = state.lock().unwrap();
@@ -1882,8 +2126,9 @@ pub fn cancel_update_download(state: State<'_, Shared>) -> Value {
 }
 
 fn version_key(value: &str) -> Vec<u64> {
-    let mut key = regex::Regex::new(r"\d+")
-        .unwrap()
+    static DIGITS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let digits = DIGITS.get_or_init(|| regex::Regex::new(r"\d+").expect("valid version regex"));
+    let mut key = digits
         .find_iter(value)
         .map(|m| m.as_str().parse::<u64>().unwrap_or(0))
         .collect::<Vec<_>>();
@@ -1960,7 +2205,7 @@ fn read_update_state() -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_update_state() -> Value {
     let mut state = read_update_state();
     let target = state.get("target_version").and_then(Value::as_str).unwrap_or("").to_string();
@@ -2080,7 +2325,7 @@ fn launch_update_helper(_action: &str, _archive: &str, _app_dir: &str, _exe: &st
     Err("此平台不支援背景更新輔助程式".to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rollback_update(app: tauri::AppHandle) -> Value {
     let state = read_update_state();
     let backup = previous_backup_dir();
@@ -2102,7 +2347,7 @@ pub fn rollback_update(app: tauri::AppHandle) -> Value {
     json!({"ok": true, "rollback_started": true})
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn run_update_installer(app: tauri::AppHandle, path: String, target_version: String) -> Value {
     let target = match fs::canonicalize(&path) {
         Ok(path) => path,
@@ -2138,7 +2383,7 @@ pub fn run_update_installer(app: tauri::AppHandle, path: String, target_version:
     ok()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_list(state: State<'_, Shared>) -> Value {
     let (disable_system_proxy, restore_system_proxy, network_mode) = {
         let s = state.lock().unwrap();
@@ -2184,11 +2429,13 @@ pub fn vpn_list(state: State<'_, Shared>) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_connect(state: State<'_, Shared>, name: String) -> Value {
     if std::env::consts::OS != "windows" {
         return err("Windows VPN 僅支援 Windows");
     }
+    let op_lock = vpn_op_lock();
+    let _vpn_op = op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let profile = match vpn_profile(&name) {
         Ok(Some(profile)) => profile,
         Ok(None) => return err("找不到該 VPN 連線"),
@@ -2213,7 +2460,10 @@ pub fn vpn_connect(state: State<'_, Shared>, name: String) -> Value {
         Err(e) => return err(format!("關閉系統代理失敗：{e}")),
     };
     let baseline = probe_http(None, 6);
-    match vpn_ras_dial(profile_name, &credential.username, &credential.password) {
+    let dial_result = vpn_ras_dial(profile_name, &credential.username, &credential.password);
+    invalidate_vpn_cache();
+    invalidate_egress_cache();
+    match dial_result {
         Ok(()) => {
             std::thread::sleep(Duration::from_millis(1200));
             let validation = probe_http(None, 8);
@@ -2272,7 +2522,7 @@ pub fn vpn_connect(state: State<'_, Shared>, name: String) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_connect_with_credentials(
     state: State<'_, Shared>,
     name: String,
@@ -2283,6 +2533,8 @@ pub fn vpn_connect_with_credentials(
     if std::env::consts::OS != "windows" {
         return err("Windows VPN 僅支援 Windows");
     }
+    let op_lock = vpn_op_lock();
+    let _vpn_op = op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let profile = match vpn_profile(&name) {
         Ok(Some(profile)) => profile,
         Ok(None) => return err("找不到該 VPN 連線"),
@@ -2300,7 +2552,10 @@ pub fn vpn_connect_with_credentials(
         Err(e) => return err(format!("關閉系統代理失敗：{e}")),
     };
     let baseline = probe_http(None, 6);
-    match vpn_ras_dial(profile_name, &username, &password) {
+    let dial_result = vpn_ras_dial(profile_name, &username, &password);
+    invalidate_vpn_cache();
+    invalidate_egress_cache();
+    match dial_result {
         Ok(()) => {
             let mut warning = String::new();
             let mut credentials_saved = false;
@@ -2369,11 +2624,13 @@ pub fn vpn_connect_with_credentials(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_disconnect(state: State<'_, Shared>, name: String) -> Value {
     if std::env::consts::OS != "windows" {
         return err("Windows VPN 僅支援 Windows");
     }
+    let op_lock = vpn_op_lock();
+    let _vpn_op = op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let profile = match vpn_profile(&name) {
         Ok(Some(profile)) => profile,
         Ok(None) => return err("找不到該 VPN 連線"),
@@ -2382,9 +2639,14 @@ pub fn vpn_disconnect(state: State<'_, Shared>, name: String) -> Value {
     let Some(profile_name) = profile.get("name").and_then(Value::as_str) else {
         return err("VPN 連線名稱無效");
     };
-    match hidden_command("rasdial.exe").args([profile_name, "/disconnect"]).output() {
+    let mut command = hidden_command("rasdial.exe");
+    command.args([profile_name, "/disconnect"]);
+    let result = run_command_with_timeout(&mut command, Duration::from_secs(10));
+    invalidate_vpn_cache();
+    invalidate_egress_cache();
+    match result {
         Ok(output) if output.status.success() => {
-            let restored = restore_vpn_proxy(&mut state.lock().unwrap());
+            let restored = restore_vpn_proxy(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
             json!({"ok": true, "disconnected": true, "proxy_restored": restored})
         }
         Ok(output) => err(format!("VPN 斷線失敗（代碼 {}）", output.status.code().unwrap_or(-1))),
@@ -2392,7 +2654,7 @@ pub fn vpn_disconnect(state: State<'_, Shared>, name: String) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_set_auto_proxy(state: State<'_, Shared>, enabled: bool) -> Value {
     let mut s = state.lock().unwrap();
     s.store.data.vpn_disable_system_proxy = enabled;
@@ -2402,7 +2664,7 @@ pub fn vpn_set_auto_proxy(state: State<'_, Shared>, enabled: bool) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_add(name: String, server: String, tunnel_type: String) -> Value {
     if std::env::consts::OS != "windows" {
         return err("Windows VPN 僅支援 Windows");
@@ -2423,13 +2685,15 @@ pub fn vpn_add(name: String, server: String, tunnel_type: String) -> Value {
         "Add-VpnConnection -Name {} -ServerAddress {} -TunnelType {} -EncryptionLevel Required -AuthenticationMethod {} -RememberCredential -Force",
         ps_quote(&name), ps_quote(&server), ps_quote(tunnel), ps_quote(auth)
     );
-    match vpn_profile_command(&script) {
+    let result = vpn_profile_command(&script);
+    invalidate_vpn_cache();
+    match result {
         Ok(()) => json!({"ok": true, "name": name}),
         Err(e) => err(format!("新增 VPN 失敗：{e}")),
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_edit(name: String, server: String, tunnel_type: String) -> Value {
     if std::env::consts::OS != "windows" {
         return err("Windows VPN 僅支援 Windows");
@@ -2446,13 +2710,15 @@ pub fn vpn_edit(name: String, server: String, tunnel_type: String) -> Value {
         "Set-VpnConnection -Name {} -ServerAddress {} -TunnelType {} -RememberCredential $true",
         ps_quote(&name), ps_quote(&server), ps_quote(tunnel)
     );
-    match vpn_profile_command(&script) {
+    let result = vpn_profile_command(&script);
+    invalidate_vpn_cache();
+    match result {
         Ok(()) => ok(),
         Err(e) => err(format!("修改 VPN 失敗：{e}")),
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_delete(name: String) -> Value {
     if std::env::consts::OS != "windows" {
         return err("Windows VPN 僅支援 Windows");
@@ -2462,7 +2728,9 @@ pub fn vpn_delete(name: String) -> Value {
         return err("找不到該 VPN 連線");
     }
     let script = format!("Remove-VpnConnection -Name {} -Force", ps_quote(&name));
-    match vpn_profile_command(&script) {
+    let result = vpn_profile_command(&script);
+    invalidate_vpn_cache();
+    match result {
         Ok(()) => {
             vpn_credential_delete(&name);
             ok()
@@ -2471,7 +2739,7 @@ pub fn vpn_delete(name: String) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_set_restore_proxy(state: State<'_, Shared>, enabled: bool) -> Value {
     let mut s = state.lock().unwrap();
     s.store.data.vpn_restore_system_proxy = enabled;
@@ -2481,11 +2749,13 @@ pub fn vpn_set_restore_proxy(state: State<'_, Shared>, enabled: bool) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_network_mode(state: State<'_, Shared>, mode: String) -> Value {
     if !["proxy", "vpn", "coexist"].contains(&mode.as_str()) {
         return err("無效的網路接管模式");
     }
+    let op_lock = vpn_op_lock();
+    let _vpn_op = op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let connected = if mode == "proxy" && std::env::consts::OS == "windows" {
         match vpn_snapshot() {
             Ok((connections, _)) => connections
@@ -2497,19 +2767,21 @@ pub fn set_network_mode(state: State<'_, Shared>, mode: String) -> Value {
     } else {
         Vec::new()
     };
-    let mut s = state.lock().unwrap();
-    let port = s.store.data.controller_port;
-    if mode == "vpn" && proxy::is_on(&s.store) {
-        if let Err(e) = proxy::set_system_proxy(&mut s.store, false, core::is_up(port)) {
-            return err(e);
-        }
-    } else if mode == "proxy" {
+    let port = {
+        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        s.store.data.controller_port
+    };
+    if mode == "proxy" {
+        // Disconnecting VPN profiles spawns rasdial.exe for each connection; do
+        // it without holding the shared state mutex so the UI keeps loading.
         let mut failures = Vec::new();
         for item in connected {
             let Some(name) = item.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            match hidden_command("rasdial.exe").args([name, "/disconnect"]).output() {
+            let mut command = hidden_command("rasdial.exe");
+            command.args([name, "/disconnect"]);
+            match run_command_with_timeout(&mut command, Duration::from_secs(10)) {
                 Ok(output) if output.status.success() => {}
                 Ok(output) => failures.push(format!("{name}：代碼 {}", output.status.code().unwrap_or(-1))),
                 Err(e) => failures.push(format!("{name}：{e}")),
@@ -2518,41 +2790,95 @@ pub fn set_network_mode(state: State<'_, Shared>, mode: String) -> Value {
         if !failures.is_empty() {
             return err(format!("無法切換到只用代理：{}", failures.join("；")));
         }
-        if !proxy::is_on(&s.store) {
-            if let Err(e) = proxy::set_system_proxy(&mut s.store, true, core::is_up(port)) {
+        let proxy_off = {
+            let s = state.lock().unwrap_or_else(|e| e.into_inner());
+            !proxy::is_on(&s.store)
+        };
+        if proxy_off {
+            let up = core::is_up(port);
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = proxy::set_system_proxy(&mut s.store, true, up) {
+                return err(e);
+            }
+        }
+    } else if mode == "vpn" {
+        let proxy_on = {
+            let s = state.lock().unwrap_or_else(|e| e.into_inner());
+            proxy::is_on(&s.store)
+        };
+        if proxy_on {
+            let up = core::is_up(port);
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = proxy::set_system_proxy(&mut s.store, false, up) {
                 return err(e);
             }
         }
     }
-    s.store.data.network_mode = mode.clone();
-    if let Err(e) = s.store.save() {
-        return err(format!("保存網路模式失敗：{e}"));
-    }
+    let port = {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        s.store.data.network_mode = mode.clone();
+        if let Err(e) = s.store.save() {
+            return err(format!("保存網路模式失敗：{e}"));
+        }
+        s.store.data.controller_port
+    };
     // Rebuild the core config so "VPN only" also pins the core to direct egress.
-    if core::is_up(s.store.data.controller_port) {
+    if core::is_up(port) {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         let _ = do_reload(&mut *s);
     }
+    invalidate_egress_cache();
     json!({"ok": true, "network_mode": mode})
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn network_diagnostics(state: State<'_, Shared>) -> Value {
     let (proxy_on, network_mode, mixed_port) = {
         let s = state.lock().unwrap();
         (proxy::is_on(&s.store), s.store.data.network_mode.clone(), s.store.data.mixed_port)
     };
-    let dns_servers = system_dns_servers();
-    let addresses = "cp.cloudflare.com:443".to_socket_addrs().map(|v| v.collect::<Vec<_>>()).unwrap_or_default();
     let (config_doh, dot_templates) = configured_dns_protocols();
-    let system_doh = doh_template_count();
+    // The independent probes below each wait on PowerShell, DNS or the network;
+    // run them concurrently so a diagnostic pass is bounded by the slowest one.
+    let (addresses, dns_servers, system_doh, ipv6_route, ipv6_connectivity) = std::thread::scope(|scope| {
+        let addr_handle = scope.spawn(|| {
+            "cp.cloudflare.com:443"
+                .to_socket_addrs()
+                .map(|v| v.collect::<Vec<_>>())
+                .unwrap_or_default()
+        });
+        let dns_handle = scope.spawn(system_dns_servers);
+        let doh_handle = scope.spawn(doh_template_count);
+        let ipv6_route_handle = scope.spawn(Profiles::ipv6_route_available);
+        let ipv6_conn_handle = scope.spawn(test_ipv6_connectivity);
+        (
+            addr_handle.join().unwrap_or_default(),
+            dns_handle.join().unwrap_or_default(),
+            doh_handle.join().unwrap_or(0),
+            ipv6_route_handle.join().unwrap_or(true),
+            ipv6_conn_handle.join().unwrap_or(false),
+        )
+    });
     let doh_templates = system_doh.saturating_add(config_doh);
-    let ipv6_route = Profiles::ipv6_route_available();
-    let ipv6_connectivity = test_ipv6_connectivity();
     let ipv6_preferred = addresses.first().map(|a| a.is_ipv6()).unwrap_or(false);
     let dns_ok = !addresses.is_empty();
     let dns_leak_suspected = proxy_on && !dns_servers.is_empty() && !dns_servers.iter().any(|v| v.starts_with("127.") || v == "::1");
-    let dns_resolver_ip = dns_servers.first().map(|server| first_ip(&dns_query_txt("o-o.myaddr.l.google.com", server, Duration::from_secs(4)))).unwrap_or_default();
-    let proxy_egress_ip = if proxy_on { first_ip(&fetch_egress_ip(Some(&format!("http://127.0.0.1:{mixed_port}")))) } else { String::new() };
+    let proxy_url = if proxy_on { Some(format!("http://127.0.0.1:{mixed_port}")) } else { None };
+    let (dns_resolver_ip, proxy_egress_ip) = std::thread::scope(|scope| {
+        let dns_handle = scope.spawn(|| {
+            dns_servers
+                .first()
+                .map(|server| first_ip(&dns_query_txt("o-o.myaddr.l.google.com", server, Duration::from_secs(4))))
+                .unwrap_or_default()
+        });
+        let egress_handle = scope.spawn(|| {
+            proxy_url
+                .as_deref()
+                .map(|proxy| first_ip(&fetch_egress_ip(Some(proxy))))
+                .unwrap_or_default()
+        });
+        (dns_handle.join().unwrap_or_default(), egress_handle.join().unwrap_or_default())
+    });
     let dns_leak_confirmed = proxy_on && !dns_resolver_ip.is_empty() && !proxy_egress_ip.is_empty() && dns_resolver_ip != proxy_egress_ip;
     let dns_encryption_conflict = (system_doh > 0 || config_doh > 0) && dot_templates > 0;
     let mut issues = grouped_network_issues(&core::log_lines(300));
@@ -2595,9 +2921,18 @@ pub fn network_diagnostics(state: State<'_, Shared>) -> Value {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn network_repair(state: State<'_, Shared>, action: String) -> Value {
     let action = action.trim().to_ascii_lowercase();
+    if action == "flush" {
+        let mut command = hidden_command("ipconfig.exe");
+        command.arg("/flushdns");
+        let _ = run_command_with_timeout(&mut command, Duration::from_secs(8));
+        return json!({"ok": true, "action": action});
+    }
+    if !matches!(action.as_str(), "ipv6" | "dns" | "dns-system") {
+        return err("無效的網路修復動作");
+    }
     let mut s = state.lock().unwrap();
     let previous_ipv6 = s.store.data.force_disable_ipv6;
     let previous_dns = s.store.data.dns_mode.clone();
@@ -2605,10 +2940,6 @@ pub fn network_repair(state: State<'_, Shared>, action: String) -> Value {
         "ipv6" => s.store.data.force_disable_ipv6 = true,
         "dns" => s.store.data.dns_mode = "backup".into(),
         "dns-system" => s.store.data.dns_mode = "auto".into(),
-        "flush" => {
-            let _ = hidden_command("ipconfig.exe").arg("/flushdns").output();
-            return json!({"ok": true, "action": action});
-        }
         _ => return err("無效的網路修復動作"),
     }
     if let Err(e) = s.store.save() {
@@ -2629,17 +2960,25 @@ pub fn network_repair(state: State<'_, Shared>, action: String) -> Value {
 fn flush_dns_cache() -> bool {
     #[cfg(windows)]
     {
-        matches!(hidden_command("ipconfig.exe").arg("/flushdns").output(), Ok(o) if o.status.success())
+        let mut command = hidden_command("ipconfig.exe");
+        command.arg("/flushdns");
+        matches!(run_command_with_timeout(&mut command, Duration::from_secs(8)), Ok(o) if o.status.success())
     }
     #[cfg(target_os = "macos")]
     {
-        let a = matches!(hidden_command("dscacheutil").arg("-flushcache").output(), Ok(o) if o.status.success());
-        let b = matches!(hidden_command("killall").args(["-HUP", "mDNSResponder"]).output(), Ok(o) if o.status.success());
+        let mut flush_cmd = hidden_command("dscacheutil");
+        flush_cmd.arg("-flushcache");
+        let a = matches!(run_command_with_timeout(&mut flush_cmd, Duration::from_secs(8)), Ok(o) if o.status.success());
+        let mut hup_cmd = hidden_command("killall");
+        hup_cmd.args(["-HUP", "mDNSResponder"]);
+        let b = matches!(run_command_with_timeout(&mut hup_cmd, Duration::from_secs(8)), Ok(o) if o.status.success());
         a || b
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        matches!(hidden_command("resolvectl").arg("flush-caches").output(), Ok(o) if o.status.success())
+        let mut command = hidden_command("resolvectl");
+        command.arg("flush-caches");
+        matches!(run_command_with_timeout(&mut command, Duration::from_secs(8)), Ok(o) if o.status.success())
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -2664,7 +3003,9 @@ fn disconnect_all_vpns() -> (Vec<String>, Vec<String>) {
             let Some(name) = item.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            match hidden_command("rasdial.exe").args([name, "/disconnect"]).output() {
+            let mut command = hidden_command("rasdial.exe");
+            command.args([name, "/disconnect"]);
+            match run_command_with_timeout(&mut command, Duration::from_secs(10)) {
                 Ok(output) if output.status.success() => done.push(name.to_string()),
                 Ok(output) => failures.push(format!(
                     "{name}：代碼 {}",
@@ -2673,6 +3014,8 @@ fn disconnect_all_vpns() -> (Vec<String>, Vec<String>) {
                 Err(e) => failures.push(format!("{name}：{e}")),
             }
         }
+        invalidate_vpn_cache();
+        invalidate_egress_cache();
         (done, failures)
     }
     #[cfg(not(windows))]
@@ -2696,7 +3039,7 @@ fn reset_settings_defaults(data: &mut crate::state::Settings) {
 /// IPv6 handling to the system defaults, flushes the resolver cache and reloads
 /// the core with the cleaned-up config. An external proxy that is not ours is
 /// left alone.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reset_network(state: State<'_, Shared>) -> Value {
     let (vpn_done, mut warnings) = disconnect_all_vpns();
 
@@ -2750,6 +3093,8 @@ pub fn reset_network(state: State<'_, Shared>) -> Value {
     drop(s);
 
     let flushed = flush_dns_cache();
+    invalidate_vpn_cache();
+    invalidate_egress_cache();
 
     json!({
         "ok": proxy_ok,
@@ -2765,16 +3110,17 @@ pub fn reset_network(state: State<'_, Shared>) -> Value {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_forget_credentials(name: String) -> Value {
     if std::env::consts::OS != "windows" {
         return err("Windows VPN 僅支援 Windows");
     }
     vpn_credential_delete(name.trim());
+    invalidate_vpn_cache();
     ok()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_open_settings() -> Value {
     if std::env::consts::OS != "windows" {
         return err("Windows VPN 僅支援 Windows");
@@ -2785,7 +3131,7 @@ pub fn vpn_open_settings() -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_set_advanced(setting: String, enabled: bool) -> Value {
     if std::env::consts::OS != "windows" {
         return err("Windows VPN 僅支援 Windows");
@@ -2796,13 +3142,14 @@ pub fn vpn_set_advanced(setting: String, enabled: bool) -> Value {
         _ => return err("無效的 VPN 進階設定"),
     };
     let data = if enabled { "0" } else { "1" };
-    let direct = hidden_command("reg.exe")
-        .args([
-            "add", VPN_REGISTRY_KEY,
-            "/v", value_name, "/t", "REG_DWORD", "/d", data, "/f",
-        ])
-        .output();
+    let mut command = hidden_command("reg.exe");
+    command.args([
+        "add", VPN_REGISTRY_KEY,
+        "/v", value_name, "/t", "REG_DWORD", "/d", data, "/f",
+    ]);
+    let direct = run_command_with_timeout(&mut command, Duration::from_secs(10));
     if matches!(&direct, Ok(output) if output.status.success()) {
+        invalidate_vpn_cache();
         return json!({"ok": true, "pending": false});
     }
     let script = format!(
@@ -2814,16 +3161,19 @@ pub fn vpn_set_advanced(setting: String, enabled: bool) -> Value {
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script.as_str()])
         .spawn()
     {
-        Ok(_) => json!({
-            "ok": true,
-            "pending": true,
-            "message": "請在 Windows 的 UAC 提示中允許變更。"
-        }),
+        Ok(_) => {
+            invalidate_vpn_cache();
+            json!({
+                "ok": true,
+                "pending": true,
+                "message": "請在 Windows 的 UAC 提示中允許變更。"
+            })
+        }
         Err(e) => err(format!("更新 VPN 進階設定失敗：{e}")),
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn record_ui_error(message: String, stack: String) -> Value {
     crate::state::write_crash("ui", &format!("{message}\n{stack}"));
     ok()
@@ -2835,8 +3185,28 @@ fn read_tail(path: &std::path::Path, limit: usize) -> String {
     String::from_utf8_lossy(&data[start..]).to_string()
 }
 
-fn diagnostics_text(s: &AppState) -> Result<(String, crate::state::RedactionSummary), String> {
-    let port = s.store.data.controller_port;
+struct DiagnosticsSnapshot {
+    port: u16,
+    mode: String,
+    mixed_port: u16,
+    profile_count: usize,
+    active_kind: String,
+    sys_proxy: bool,
+}
+
+fn diagnostics_snapshot(s: &AppState) -> DiagnosticsSnapshot {
+    DiagnosticsSnapshot {
+        port: s.store.data.controller_port,
+        mode: s.store.data.mode.clone(),
+        mixed_port: s.store.data.mixed_port,
+        profile_count: s.profiles.entries.len(),
+        active_kind: s.profiles.active_entry(&s.store).kind,
+        sys_proxy: proxy::is_on(&s.store),
+    }
+}
+
+fn diagnostics_text(snap: &DiagnosticsSnapshot) -> Result<(String, crate::state::RedactionSummary), String> {
+    let port = snap.port;
     let running = core::is_up(port);
     let logs_dir = data_dir().join("logs");
     let mut text = format!(
@@ -2847,12 +3217,12 @@ fn diagnostics_text(s: &AppState) -> Result<(String, crate::state::RedactionSumm
         std::env::consts::ARCH,
         running,
         if running { core::version(port).unwrap_or_default() } else { "-".into() },
-        proxy::is_on(&s.store),
-        s.store.data.mode,
-        s.store.data.mixed_port,
+        snap.sys_proxy,
+        snap.mode,
+        snap.mixed_port,
         port,
-        s.profiles.entries.len(),
-        s.profiles.active_entry(&s.store).kind,
+        snap.profile_count,
+        snap.active_kind,
     );
     for (label, file) in [
         ("APP LOG", logs_dir.join("app.log")),
@@ -2866,10 +3236,13 @@ fn diagnostics_text(s: &AppState) -> Result<(String, crate::state::RedactionSumm
     Ok((report.text, report.summary))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn diagnostics_preview(state: State<'_, Shared>) -> Value {
-    let s = state.lock().unwrap_or_else(|e| e.into_inner());
-    match diagnostics_text(&s) {
+    let snapshot = {
+        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        diagnostics_snapshot(&s)
+    };
+    match diagnostics_text(&snapshot) {
         Ok((text, summary)) => json!({
             "ok": true,
             "text": text,
@@ -2879,10 +3252,13 @@ pub fn diagnostics_preview(state: State<'_, Shared>) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_diagnostics(state: State<'_, Shared>) -> Value {
-    let s = state.lock().unwrap_or_else(|e| e.into_inner());
-    let (text, _) = match diagnostics_text(&s) {
+    let snapshot = {
+        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        diagnostics_snapshot(&s)
+    };
+    let (text, _) = match diagnostics_text(&snapshot) {
         Ok(value) => value,
         Err(e) => return err(e),
     };
@@ -2902,12 +3278,12 @@ pub fn export_diagnostics(state: State<'_, Shared>) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_logs() -> Value {
     json!({"ok": true, "lines": core::log_lines(300)})
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_settings(state: State<'_, Shared>, mixed_port: u16, controller_port: u16) -> Value {
     let mut s = state.lock().unwrap();
     if !(1024..=65535).contains(&mixed_port) || !(1024..=65535).contains(&controller_port) {
@@ -2916,12 +3292,13 @@ pub fn save_settings(state: State<'_, Shared>, mixed_port: u16, controller_port:
     if mixed_port == controller_port {
         return err("兩個連接埠不能相同");
     }
+    let old_ctl = s.store.data.controller_port;
+    let was_running = core::is_up(old_ctl);
     let changed_mixed = mixed_port != s.store.data.mixed_port;
-    let changed_ctl = controller_port != s.store.data.controller_port;
+    let changed_ctl = controller_port != old_ctl;
     s.store.data.mixed_port = mixed_port;
     s.store.data.controller_port = controller_port;
     let _ = s.store.save();
-    let was_running = core::is_up(s.store.data.controller_port);
     if was_running && (changed_mixed || changed_ctl) {
         s.core.stop();
         if let Err(e) = do_start(&mut *s) {
@@ -2934,7 +3311,7 @@ pub fn save_settings(state: State<'_, Shared>, mixed_port: u16, controller_port:
     ok()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_data_dir() -> Value {
     match open::that(data_dir()) {
         Ok(_) => ok(),
@@ -2942,7 +3319,7 @@ pub fn open_data_dir() -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_url(url: String) -> Value {
     let Ok(parsed) = url::Url::parse(url.trim()) else {
         return err("無效的網址");
@@ -2960,7 +3337,7 @@ pub fn open_url(url: String) -> Value {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn quit_app(app: tauri::AppHandle, state: State<'_, Shared>) -> Value {
     cleanup(&state);
     app.exit(0);
@@ -3116,11 +3493,11 @@ mod update_tests {
     fn release() -> Value {
         json!({
             "assets": [
-                {"name": "KumoRoute-win-x64-setup.exe", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.11/KumoRoute-win-x64-setup.exe", "size": 23000000},
-                {"name": "KumoRoute-win-x64.zip", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.11/KumoRoute-win-x64.zip", "size": 30000000},
-                {"name": "KumoRoute-macos-universal.dmg", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.11/KumoRoute-macos-universal.dmg", "size": 54000000},
-                {"name": "KumoRoute-linux-x86_64.AppImage", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.11/KumoRoute-linux-x86_64.AppImage", "size": 108000000},
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.11/SHA256SUMS.txt", "size": 600}
+                {"name": "KumoRoute-win-x64-setup.exe", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-win-x64-setup.exe", "size": 23000000},
+                {"name": "KumoRoute-win-x64.zip", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-win-x64.zip", "size": 30000000},
+                {"name": "KumoRoute-macos-universal.dmg", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-macos-universal.dmg", "size": 54000000},
+                {"name": "KumoRoute-linux-x86_64.AppImage", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/KumoRoute-linux-x86_64.AppImage", "size": 108000000},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/SHA256SUMS.txt", "size": 600}
             ]
         })
     }
@@ -3157,7 +3534,7 @@ mod update_tests {
         let digest = "a".repeat(64);
         let sums = format!("{digest}  KumoRoute-win-x64-setup.exe\n");
         assert_eq!(parse_sha256sums(&sums, "KumoRoute-win-x64-setup.exe"), Some(digest));
-        assert!(safe_update_url("https://github.com/cypwlp/kumoroute/releases/download/v0.8.11/file.exe"));
+        assert!(safe_update_url("https://github.com/cypwlp/kumoroute/releases/download/v0.8.12/file.exe"));
         assert!(safe_update_url("http://129.204.149.106/downloads/KumoRoute-win-x64-setup.exe"));
         assert!(!safe_update_url("https://evil.example/file.exe"));
         assert!(!safe_update_url("http://github.com/file.exe"));

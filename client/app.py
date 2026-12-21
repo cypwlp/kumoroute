@@ -1,5 +1,6 @@
 """KumoRoute - lightweight Clash/mihomo desktop client."""
 
+import concurrent.futures
 import ctypes
 import hashlib
 import importlib.util
@@ -30,7 +31,7 @@ import yaml
 
 APP_NAME = "KumoRoute"
 LEGACY_APP_NAME = "MyClash"
-APP_VERSION = "0.8.11"
+APP_VERSION = "0.8.12"
 CREATE_NO_WINDOW = 0x08000000
 SUB_UA = f"KumoRoute/{APP_VERSION}"
 TEST_URL = "https://cp.cloudflare.com/generate_204"
@@ -48,6 +49,14 @@ rules:
 """
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_DATA_DIR_CACHE: tuple[tuple[str, str], Path] | None = None
+_CORE_BINARY_CACHE: Path | None = None
+_IPV6_CACHE: tuple[float, bool] | None = None
+_IPV6_LOCK = threading.Lock()
+_API_CACHE_INIT_LOCK = threading.Lock()
+VPN_LIST_CACHE_TTL = 3.0
+EGRESS_CACHE_TTL = 15.0
 
 
 def _frozen():
@@ -67,22 +76,36 @@ def exe_dir() -> Path:
 
 
 def data_dir() -> Path:
-    base = Path(os.environ.get("APPDATA") or Path.home())
-    d = base / APP_NAME
-    legacy = base / LEGACY_APP_NAME
-    if not d.exists() and legacy.is_dir():
-        try:
-            legacy.rename(d)
-        except OSError:
-            pass
+    global _DATA_DIR_CACHE
+    env_dir = os.environ.get("KUMOROUTE_DATA_DIR", "")
+    appdata = os.environ.get("APPDATA", "")
+    key = (env_dir, "" if env_dir else (appdata or str(Path.home())))
+    if _DATA_DIR_CACHE is not None and _DATA_DIR_CACHE[0] == key:
+        return _DATA_DIR_CACHE[1]
+    if env_dir:
+        d = Path(env_dir)
+    else:
+        base = Path(appdata or Path.home())
+        d = base / APP_NAME
+        legacy = base / LEGACY_APP_NAME
+        if not d.exists() and legacy.is_dir():
+            try:
+                legacy.rename(d)
+            except OSError:
+                pass
     (d / "profiles").mkdir(parents=True, exist_ok=True)
     (d / "logs").mkdir(parents=True, exist_ok=True)
+    _DATA_DIR_CACHE = (key, d)
     return d
 
 
 def core_binary() -> Path | None:
+    global _CORE_BINARY_CACHE
+    if _CORE_BINARY_CACHE is not None:
+        return _CORE_BINARY_CACHE
     for p in (exe_dir() / "core" / "mihomo.exe", resource_dir() / "core" / "mihomo.exe"):
         if p.is_file():
+            _CORE_BINARY_CACHE = p
             return p
     return None
 
@@ -184,7 +207,16 @@ def install_crash_hooks() -> None:
 def app_log(msg: str) -> None:
     line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n"
     try:
-        with open(data_dir() / "logs" / "app.log", "a", encoding="utf-8") as f:
+        log_dir = data_dir() / "logs"
+        path = log_dir / "app.log"
+        try:
+            if path.exists() and path.stat().st_size > 1024 * 1024:
+                backup = log_dir / "app.1.log"
+                backup.unlink(missing_ok=True)
+                path.replace(backup)
+        except OSError:
+            pass
+        with open(path, "a", encoding="utf-8") as f:
             f.write(line)
     except OSError:
         pass
@@ -804,7 +836,7 @@ class Profiles:
         cfg["log-level"] = "info"
         cfg.setdefault("unified-delay", True)
         cfg.setdefault("tcp-concurrent", True)
-        if self._store.data.get("force_disable_ipv6") or ("ipv6" not in cfg and not _has_global_ipv6()):
+        if self._store.data.get("force_disable_ipv6") or ("ipv6" not in cfg and not _has_global_ipv6_cached()):
             cfg["ipv6"] = False
         elif "ipv6" not in cfg:
             cfg["ipv6"] = True
@@ -853,7 +885,7 @@ class Core:
             method=method,
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _LOCAL_OPENER.open(req, timeout=timeout) as r:
             raw = r.read()
         return json.loads(raw.decode("utf-8")) if raw else None
 
@@ -870,6 +902,7 @@ class Core:
         with self.lock:
             if self.is_up():
                 return True, ""
+            self.stop()
             binary = core_binary()
             if not binary:
                 return False, "找不到 mihomo 核心（core/mihomo.exe）"
@@ -1021,6 +1054,17 @@ def _has_global_ipv6() -> bool:
     except OSError:
         return True
     return False
+
+
+def _has_global_ipv6_cached() -> bool:
+    global _IPV6_CACHE
+    with _IPV6_LOCK:
+        now = time.monotonic()
+        if _IPV6_CACHE is not None and now - _IPV6_CACHE[0] < 30:
+            return _IPV6_CACHE[1]
+        value = _has_global_ipv6()
+        _IPV6_CACHE = (now, value)
+        return value
 
 
 def _proxy_last_delay(proxy: dict) -> int | None:
@@ -1277,16 +1321,20 @@ class Api:
     def get_state(self) -> dict:
         recovery = self._proxy_recovery
         self._proxy_recovery = None
-        running = self._core.is_up()
         mode = self._store.data.get("mode", "rule")
+        try:
+            configs = self._core.api("GET", "/configs")
+        except Exception:
+            configs = None
+        running = configs is not None
+        core_version = None
         if running:
-            try:
-                mode = self._core.api("GET", "/configs").get("mode", mode)
-            except Exception:
-                pass
+            if isinstance(configs, dict):
+                mode = configs.get("mode", mode)
+            core_version = self._core.version()
         return {
             "app_version": APP_VERSION,
-            "core_version": self._core.version() if running else None,
+            "core_version": core_version,
             "running": running,
             "sys_proxy": is_system_proxy_on(self._store),
             "mode": mode,
@@ -1334,6 +1382,7 @@ class Api:
             return {"ok": False, "error": str(exc)}
 
     def set_system_proxy(self, enabled: bool) -> dict:
+        self._invalidate_egress_cache()
         was_enabled = is_system_proxy_on(self._store)
         try:
             if enabled:
@@ -1404,12 +1453,12 @@ class Api:
             return result
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+        finally:
+            self._invalidate_egress_cache()
 
     # ---- proxies ----
 
     def get_proxy_groups(self) -> dict:
-        if not self._core.is_up():
-            return {"ok": True, "groups": []}
         try:
             data = self._core.api("GET", "/proxies", timeout=8)
             proxies = data.get("proxies") or {}
@@ -1644,8 +1693,6 @@ class Api:
     # ---- live data ----
 
     def get_live(self) -> dict:
-        if not self._core.is_up():
-            return {"running": False}
         try:
             d = self._core.api("GET", "/connections", timeout=5)
             raw = d.get("connections") or []
@@ -1706,12 +1753,14 @@ class Api:
                 return {"ok": False, "error": "連接埠必須在 1024–65535 之間"}
             if mp == cp:
                 return {"ok": False, "error": "兩個連接埠不能相同"}
-            changed_mixed = mp != int(self._store.data["mixed_port"])
-            changed_ctl = cp != int(self._store.data["controller_port"])
+            old_mixed = int(self._store.data["mixed_port"])
+            old_ctl = int(self._store.data["controller_port"])
+            was_running = self._core.is_up()
+            changed_mixed = mp != old_mixed
+            changed_ctl = cp != old_ctl
             self._store.data["mixed_port"] = mp
             self._store.data["controller_port"] = cp
             self._store.save()
-            was_running = self._core.is_up()
             if was_running and (changed_mixed or changed_ctl):
                 self._core.stop()
                 ok, msg = self._core.start()
@@ -1730,7 +1779,7 @@ class Api:
                 "https://api.github.com/repos/cypwlp/kumoroute/releases/latest",
                 headers={"User-Agent": SUB_UA, "Accept": "application/vnd.github+json"},
             )
-            with urllib.request.urlopen(req, timeout=12) as r:
+            with urllib.request.urlopen(req, timeout=5) as r:
                 release = json.load(r)
         except Exception:
             release = None
@@ -1738,7 +1787,7 @@ class Api:
             try:
                 with urllib.request.urlopen(
                     urllib.request.Request(MIRROR_RELEASE_URL, headers={"User-Agent": SUB_UA}),
-                    timeout=8,
+                    timeout=4,
                 ) as r:
                     mirrored = json.load(r)
                 if isinstance(mirrored, dict) and mirrored.get("tag_name"):
@@ -2079,6 +2128,58 @@ class Api:
             "network_mode": data.get("network_mode", "coexist"),
         }
 
+    def _vpn_cache_state(self) -> dict:
+        state = getattr(self, "_vpn_cache", None)
+        if state is not None:
+            return state
+        with _API_CACHE_INIT_LOCK:
+            state = getattr(self, "_vpn_cache", None)
+            if state is None:
+                state = {
+                    "lock": threading.Lock(),
+                    "fetch_lock": threading.Lock(),
+                    "data": None,
+                    "ts": 0.0,
+                    "generation": 0,
+                }
+                setattr(self, "_vpn_cache", state)
+        return state
+
+    def _invalidate_vpn_cache(self) -> None:
+        state = getattr(self, "_vpn_cache", None)
+        if state is None:
+            return
+        with state["lock"]:
+            state["data"] = None
+            state["ts"] = 0.0
+            state["generation"] += 1
+
+    def _vpn_cache_fresh(self, state: dict) -> dict | None:
+        with state["lock"]:
+            data = state["data"]
+            if data is not None and time.monotonic() - state["ts"] < VPN_LIST_CACHE_TTL:
+                return data
+            return None
+
+    def _vpn_list_cached(self) -> dict:
+        state = self._vpn_cache_state()
+        cached = self._vpn_cache_fresh(state)
+        if cached is not None:
+            return cached
+        with state["fetch_lock"]:
+            cached = self._vpn_cache_fresh(state)
+            if cached is not None:
+                return cached
+            with state["lock"]:
+                generation = state["generation"]
+            result = self._vpn_list_uncached()
+            if result.get("ok"):
+                with state["lock"]:
+                    if state["generation"] == generation:
+                        state["data"] = result
+                        state["ts"] = time.monotonic()
+            return result
+
     def vpn_list(self) -> dict:
         if platform.system().lower() != "windows":
             return {
@@ -2088,6 +2189,9 @@ class Api:
                 "advanced": {"allow_metered": True, "allow_roaming": True},
                 "settings": self._vpn_settings(),
             }
+        return self._vpn_list_cached()
+
+    def _vpn_list_uncached(self) -> dict:
         try:
             result = subprocess.run(
                 ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", VPN_POWERSHELL_SCRIPT],
@@ -2257,226 +2361,270 @@ class Api:
         return result
 
     def vpn_connect(self, name: str) -> dict:
-        if platform.system().lower() != "windows":
-            return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
-        profile = self._vpn_profile(name)
-        if not profile:
-            return {"ok": False, "error": "找不到該 VPN 連線"}
+        self._invalidate_vpn_cache()
+        self._invalidate_egress_cache()
         try:
-            credential = _vpn_credential_read(profile["name"])
-        except Exception as exc:
-            return {"ok": False, "error": f"讀取 Windows VPN 憑證失敗：{exc}"}
-        if not credential:
-            return {"ok": False, "needs_credentials": True, "username": profile.get("saved_username", "")}
-        proxy_prepared = False
-        connected = False
-        try:
-            proxy_result = self._vpn_prepare_proxy()
-            if proxy_result and not proxy_result.get("ok"):
-                return proxy_result
-            proxy_prepared = bool(proxy_result and proxy_result.get("proxy_disabled"))
-            baseline = _probe_http(None, timeout=6)
-            code, message = _vpn_ras_dial(
-                profile["name"], credential["username"], credential["password"]
-            )
-            if code != 0:
+            if platform.system().lower() != "windows":
+                return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
+            profile = self._vpn_profile(name)
+            if not profile:
+                return {"ok": False, "error": "找不到該 VPN 連線"}
+            try:
+                credential = _vpn_credential_read(profile["name"])
+            except Exception as exc:
+                return {"ok": False, "error": f"讀取 Windows VPN 憑證失敗：{exc}"}
+            if not credential:
+                return {"ok": False, "needs_credentials": True, "username": profile.get("saved_username", "")}
+            proxy_prepared = False
+            connected = False
+            try:
+                proxy_result = self._vpn_prepare_proxy()
+                if proxy_result and not proxy_result.get("ok"):
+                    return proxy_result
+                proxy_prepared = bool(proxy_result and proxy_result.get("proxy_disabled"))
+                baseline = _probe_http(None, timeout=6)
+                code, message = _vpn_ras_dial(
+                    profile["name"], credential["username"], credential["password"]
+                )
+                if code != 0:
+                    if proxy_prepared:
+                        self._vpn_restore_proxy()
+                    if code in (645, 691):
+                        _vpn_credential_delete(profile["name"])
+                        return {
+                            "ok": False,
+                            "needs_credentials": True,
+                            "username": credential["username"],
+                            "stale_credentials": True,
+                        }
+                    return {"ok": False, "error": message, "code": code}
+                connected = True
+                result = self._vpn_validate_connection(profile["name"], proxy_prepared, baseline)
+                result["proxy_disabled"] = proxy_prepared
+                return result
+            except Exception as exc:
+                if connected:
+                    _vpn_ras_disconnect(profile["name"])
                 if proxy_prepared:
                     self._vpn_restore_proxy()
-                if code in (645, 691):
-                    _vpn_credential_delete(profile["name"])
-                    return {
-                        "ok": False,
-                        "needs_credentials": True,
-                        "username": credential["username"],
-                        "stale_credentials": True,
-                    }
-                return {"ok": False, "error": message, "code": code}
-            connected = True
-            result = self._vpn_validate_connection(profile["name"], proxy_prepared, baseline)
-            result["proxy_disabled"] = proxy_prepared
-            return result
-        except Exception as exc:
-            if connected:
-                _vpn_ras_disconnect(profile["name"])
-            if proxy_prepared:
-                self._vpn_restore_proxy()
-            return {"ok": False, "error": f"啟動 VPN 連線失敗：{exc}"}
+                return {"ok": False, "error": f"啟動 VPN 連線失敗：{exc}"}
+        finally:
+            self._invalidate_vpn_cache()
+            self._invalidate_egress_cache()
 
     def vpn_connect_with_credentials(
         self, name: str, username: str, password: str, remember: bool = True
     ) -> dict:
-        if platform.system().lower() != "windows":
-            return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
-        profile = self._vpn_profile(name)
-        if not profile:
-            return {"ok": False, "error": "找不到該 VPN 連線"}
-        username = str(username or "").strip()
-        password = str(password or "")
-        if not username or not password:
-            return {"ok": False, "error": "請輸入 VPN 使用者名稱與密碼"}
-        proxy_prepared = False
-        connected = False
+        self._invalidate_vpn_cache()
+        self._invalidate_egress_cache()
         try:
-            proxy_result = self._vpn_prepare_proxy()
-            if proxy_result and not proxy_result.get("ok"):
-                return proxy_result
-            proxy_prepared = bool(proxy_result and proxy_result.get("proxy_disabled"))
-            baseline = _probe_http(None, timeout=6)
-            code, message = _vpn_ras_dial(profile["name"], username, password)
-            if code != 0:
+            if platform.system().lower() != "windows":
+                return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
+            profile = self._vpn_profile(name)
+            if not profile:
+                return {"ok": False, "error": "找不到該 VPN 連線"}
+            username = str(username or "").strip()
+            password = str(password or "")
+            if not username or not password:
+                return {"ok": False, "error": "請輸入 VPN 使用者名稱與密碼"}
+            proxy_prepared = False
+            connected = False
+            try:
+                proxy_result = self._vpn_prepare_proxy()
+                if proxy_result and not proxy_result.get("ok"):
+                    return proxy_result
+                proxy_prepared = bool(proxy_result and proxy_result.get("proxy_disabled"))
+                baseline = _probe_http(None, timeout=6)
+                code, message = _vpn_ras_dial(profile["name"], username, password)
+                if code != 0:
+                    if proxy_prepared:
+                        self._vpn_restore_proxy()
+                    if code in (645, 691):
+                        _vpn_credential_delete(profile["name"])
+                        return {
+                            "ok": False,
+                            "needs_credentials": True,
+                            "username": username,
+                            "stale_credentials": True,
+                        }
+                    return {"ok": False, "error": message, "code": code}
+                connected = True
+                credentials_saved = False
+                warning = ""
+                if remember:
+                    try:
+                        credentials_saved = bool(_vpn_credential_write(profile["name"], username, password))
+                    except Exception:
+                        credentials_saved = False
+                    if not credentials_saved:
+                        warning = "已連線，但無法保存 VPN 憑證"
+                else:
+                    _vpn_credential_delete(profile["name"])
+                result = self._vpn_validate_connection(profile["name"], proxy_prepared, baseline)
+                result.update({
+                    "credentials_saved": credentials_saved,
+                    "proxy_disabled": proxy_prepared,
+                })
+                if warning and result.get("ok"):
+                    current_warning = str(result.get("warning") or "")
+                    result["warning"] = f"{current_warning} {warning}".strip()
+                return result
+            except Exception as exc:
+                if connected:
+                    _vpn_ras_disconnect(profile["name"])
                 if proxy_prepared:
                     self._vpn_restore_proxy()
-                if code in (645, 691):
-                    _vpn_credential_delete(profile["name"])
-                    return {
-                        "ok": False,
-                        "needs_credentials": True,
-                        "username": username,
-                        "stale_credentials": True,
-                    }
-                return {"ok": False, "error": message, "code": code}
-            connected = True
-            credentials_saved = False
-            warning = ""
-            if remember:
-                try:
-                    credentials_saved = bool(_vpn_credential_write(profile["name"], username, password))
-                except Exception:
-                    credentials_saved = False
-                if not credentials_saved:
-                    warning = "已連線，但無法保存 VPN 憑證"
-            else:
-                _vpn_credential_delete(profile["name"])
-            result = self._vpn_validate_connection(profile["name"], proxy_prepared, baseline)
-            result.update({
-                "credentials_saved": credentials_saved,
-                "proxy_disabled": proxy_prepared,
-            })
-            if warning and result.get("ok"):
-                current_warning = str(result.get("warning") or "")
-                result["warning"] = f"{current_warning} {warning}".strip()
-            return result
-        except Exception as exc:
-            if connected:
-                _vpn_ras_disconnect(profile["name"])
-            if proxy_prepared:
-                self._vpn_restore_proxy()
-            return {"ok": False, "error": f"啟動 VPN 連線失敗：{exc}"}
+                return {"ok": False, "error": f"啟動 VPN 連線失敗：{exc}"}
+        finally:
+            self._invalidate_vpn_cache()
+            self._invalidate_egress_cache()
 
     def vpn_disconnect(self, name: str) -> dict:
-        if platform.system().lower() != "windows":
-            return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
-        profile = self._vpn_profile(name)
-        if not profile:
-            return {"ok": False, "error": "找不到該 VPN 連線"}
-        ok, message = _vpn_ras_disconnect(profile["name"])
-        if not ok:
-            return {"ok": False, "error": message}
-        restored = self._vpn_restore_proxy()
-        return {"ok": True, "disconnected": True, "proxy_restored": restored}
+        self._invalidate_vpn_cache()
+        self._invalidate_egress_cache()
+        try:
+            if platform.system().lower() != "windows":
+                return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
+            profile = self._vpn_profile(name)
+            if not profile:
+                return {"ok": False, "error": "找不到該 VPN 連線"}
+            ok, message = _vpn_ras_disconnect(profile["name"])
+            if not ok:
+                return {"ok": False, "error": message}
+            restored = self._vpn_restore_proxy()
+            return {"ok": True, "disconnected": True, "proxy_restored": restored}
+        finally:
+            self._invalidate_vpn_cache()
+            self._invalidate_egress_cache()
 
     def vpn_set_advanced(self, setting: str, enabled: bool) -> dict:
-        if platform.system().lower() != "windows":
-            return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
-        value_name = VPN_ADVANCED_VALUES.get(str(setting or "").strip().lower())
-        if not value_name:
-            return {"ok": False, "error": "無效的 VPN 進階設定"}
-        data = "0" if bool(enabled) else "1"
+        self._invalidate_vpn_cache()
         try:
-            result = subprocess.run(
-                [
-                    "reg.exe", "add", VPN_REGISTRY_KEY,
-                    "/v", value_name, "/t", "REG_DWORD", "/d", data, "/f",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            if result.returncode == 0:
-                return {"ok": True, "pending": False}
+            if platform.system().lower() != "windows":
+                return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
+            value_name = VPN_ADVANCED_VALUES.get(str(setting or "").strip().lower())
+            if not value_name:
+                return {"ok": False, "error": "無效的 VPN 進階設定"}
+            data = "0" if bool(enabled) else "1"
+            try:
+                result = subprocess.run(
+                    [
+                        "reg.exe", "add", VPN_REGISTRY_KEY,
+                        "/v", value_name, "/t", "REG_DWORD", "/d", data, "/f",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                if result.returncode == 0:
+                    return {"ok": True, "pending": False}
 
-            elevation_script = (
-                "Start-Process -FilePath 'reg.exe' -Verb RunAs -WindowStyle Hidden -Wait "
-                f"-ArgumentList @('add','{VPN_REGISTRY_KEY}','/v','{value_name}',"
-                f"'/t','REG_DWORD','/d','{data}','/f')"
-            )
-            subprocess.Popen(
-                ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", elevation_script],
-                creationflags=CREATE_NO_WINDOW,
-            )
-            return {
-                "ok": True,
-                "pending": True,
-                "message": "請在 Windows 的 UAC 提示中允許變更。",
-            }
-        except Exception as exc:
-            return {"ok": False, "error": f"更新 VPN 進階設定失敗：{exc}"}
+                elevation_script = (
+                    "Start-Process -FilePath 'reg.exe' -Verb RunAs -WindowStyle Hidden -Wait "
+                    f"-ArgumentList @('add','{VPN_REGISTRY_KEY}','/v','{value_name}',"
+                    f"'/t','REG_DWORD','/d','{data}','/f')"
+                )
+                subprocess.Popen(
+                    ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", elevation_script],
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                return {
+                    "ok": True,
+                    "pending": True,
+                    "message": "請在 Windows 的 UAC 提示中允許變更。",
+                }
+            except Exception as exc:
+                return {"ok": False, "error": f"更新 VPN 進階設定失敗：{exc}"}
+        finally:
+            self._invalidate_vpn_cache()
 
     def vpn_add(self, name: str, server: str, tunnel_type: str) -> dict:
-        if platform.system().lower() != "windows":
-            return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
-        name, server = str(name or "").strip(), str(server or "").strip()
-        tunnel = _vpn_tunnel(tunnel_type)
-        if not name or not server or not tunnel:
-            return {"ok": False, "error": "請輸入 VPN 名稱、伺服器與類型"}
-        if self._vpn_profile(name):
-            return {"ok": False, "error": "已存在同名 VPN 連線"}
-        auth = "MsChapv2" if tunnel in ("Pptp", "L2tp") else "Eap"
-        script = (
-            f"Add-VpnConnection -Name {_ps_quote(name)} -ServerAddress {_ps_quote(server)} "
-            f"-TunnelType {_ps_quote(tunnel)} -EncryptionLevel Required "
-            f"-AuthenticationMethod {_ps_quote(auth)} -RememberCredential -Force"
-        )
-        ok, message = _vpn_profile_command(script)
-        return {"ok": True, "name": name} if ok else {"ok": False, "error": f"新增 VPN 失敗：{message}"}
+        self._invalidate_vpn_cache()
+        try:
+            if platform.system().lower() != "windows":
+                return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
+            name, server = str(name or "").strip(), str(server or "").strip()
+            tunnel = _vpn_tunnel(tunnel_type)
+            if not name or not server or not tunnel:
+                return {"ok": False, "error": "請輸入 VPN 名稱、伺服器與類型"}
+            if self._vpn_profile(name):
+                return {"ok": False, "error": "已存在同名 VPN 連線"}
+            auth = "MsChapv2" if tunnel in ("Pptp", "L2tp") else "Eap"
+            script = (
+                f"Add-VpnConnection -Name {_ps_quote(name)} -ServerAddress {_ps_quote(server)} "
+                f"-TunnelType {_ps_quote(tunnel)} -EncryptionLevel Required "
+                f"-AuthenticationMethod {_ps_quote(auth)} -RememberCredential -Force"
+            )
+            ok, message = _vpn_profile_command(script)
+            return {"ok": True, "name": name} if ok else {"ok": False, "error": f"新增 VPN 失敗：{message}"}
+        finally:
+            self._invalidate_vpn_cache()
 
     def vpn_edit(self, name: str, server: str, tunnel_type: str) -> dict:
-        if platform.system().lower() != "windows":
-            return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
-        name, server = str(name or "").strip(), str(server or "").strip()
-        tunnel = _vpn_tunnel(tunnel_type)
-        if not name or not server or not tunnel:
-            return {"ok": False, "error": "請輸入 VPN 名稱、伺服器與類型"}
-        script = (
-            f"Set-VpnConnection -Name {_ps_quote(name)} -ServerAddress {_ps_quote(server)} "
-            f"-TunnelType {_ps_quote(tunnel)} -RememberCredential $true"
-        )
-        ok, message = _vpn_profile_command(script)
-        return {"ok": True} if ok else {"ok": False, "error": f"修改 VPN 失敗：{message}"}
+        self._invalidate_vpn_cache()
+        try:
+            if platform.system().lower() != "windows":
+                return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
+            name, server = str(name or "").strip(), str(server or "").strip()
+            tunnel = _vpn_tunnel(tunnel_type)
+            if not name or not server or not tunnel:
+                return {"ok": False, "error": "請輸入 VPN 名稱、伺服器與類型"}
+            script = (
+                f"Set-VpnConnection -Name {_ps_quote(name)} -ServerAddress {_ps_quote(server)} "
+                f"-TunnelType {_ps_quote(tunnel)} -RememberCredential $true"
+            )
+            ok, message = _vpn_profile_command(script)
+            return {"ok": True} if ok else {"ok": False, "error": f"修改 VPN 失敗：{message}"}
+        finally:
+            self._invalidate_vpn_cache()
 
     def vpn_delete(self, name: str) -> dict:
-        if platform.system().lower() != "windows":
-            return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
-        name = str(name or "").strip()
-        if not name:
-            return {"ok": False, "error": "找不到該 VPN 連線"}
-        ok, message = _vpn_profile_command(f"Remove-VpnConnection -Name {_ps_quote(name)} -Force")
-        if not ok:
-            return {"ok": False, "error": f"刪除 VPN 失敗：{message}"}
-        _vpn_credential_delete(name)
-        return {"ok": True}
+        self._invalidate_vpn_cache()
+        try:
+            if platform.system().lower() != "windows":
+                return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
+            name = str(name or "").strip()
+            if not name:
+                return {"ok": False, "error": "找不到該 VPN 連線"}
+            ok, message = _vpn_profile_command(f"Remove-VpnConnection -Name {_ps_quote(name)} -Force")
+            if not ok:
+                return {"ok": False, "error": f"刪除 VPN 失敗：{message}"}
+            _vpn_credential_delete(name)
+            return {"ok": True}
+        finally:
+            self._invalidate_vpn_cache()
 
     def vpn_forget_credentials(self, name: str) -> dict:
-        if platform.system().lower() != "windows":
-            return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
+        self._invalidate_vpn_cache()
         try:
-            _vpn_credential_delete(str(name or "").strip())
-            return {"ok": True}
-        except Exception as exc:
-            return {"ok": False, "error": f"刪除 VPN 憑證失敗：{exc}"}
+            if platform.system().lower() != "windows":
+                return {"ok": False, "error": "Windows VPN 僅支援 Windows"}
+            try:
+                _vpn_credential_delete(str(name or "").strip())
+                return {"ok": True}
+            except Exception as exc:
+                return {"ok": False, "error": f"刪除 VPN 憑證失敗：{exc}"}
+        finally:
+            self._invalidate_vpn_cache()
 
     def vpn_set_auto_proxy(self, enabled: bool) -> dict:
+        self._invalidate_vpn_cache()
         self._store.data["vpn_disable_system_proxy"] = bool(enabled)
         self._store.save()
+        self._invalidate_vpn_cache()
         return {"ok": True, "disable_system_proxy": bool(enabled)}
 
     def vpn_set_restore_proxy(self, enabled: bool) -> dict:
+        self._invalidate_vpn_cache()
         self._store.data["vpn_restore_system_proxy"] = bool(enabled)
         self._store.save()
+        self._invalidate_vpn_cache()
         return {"ok": True, "restore_system_proxy": bool(enabled)}
 
     def set_network_mode(self, mode: str) -> dict:
+        self._invalidate_vpn_cache()
+        self._invalidate_egress_cache()
         mode = str(mode or "").strip().lower()
         if mode not in ("proxy", "vpn", "coexist"):
             return {"ok": False, "error": "無效的網路接管模式"}
@@ -2509,36 +2657,59 @@ class Api:
         except Exception as exc:
             self._store.data["network_mode"] = previous_mode
             return {"ok": False, "error": str(exc)}
+        finally:
+            self._invalidate_vpn_cache()
+            self._invalidate_egress_cache()
 
     def network_diagnostics(self) -> dict:
-        route = _has_global_ipv6()
-        connectivity = _test_ipv6_connectivity()
-        dns_servers = _system_dns_servers()
-        system_doh = _doh_template_count()
-        config_doh, dot_templates = _configured_dns_protocols(getattr(self, "_profiles", None))
+        def dns_lookup() -> tuple[bool, bool]:
+            try:
+                addresses = socket.getaddrinfo("cp.cloudflare.com", 443, type=socket.SOCK_STREAM)
+                return bool(addresses), bool(addresses) and addresses[0][0] == socket.AF_INET6
+            except OSError:
+                return False, False
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            route_future = pool.submit(_has_global_ipv6)
+            connectivity_future = pool.submit(_test_ipv6_connectivity)
+            dns_servers_future = pool.submit(_system_dns_servers)
+            system_doh_future = pool.submit(_doh_template_count)
+            protocols_future = pool.submit(_configured_dns_protocols, getattr(self, "_profiles", None))
+            dns_lookup_future = pool.submit(dns_lookup)
+            proxy_on_future = pool.submit(is_system_proxy_on, self._store)
+            logs_future = pool.submit(self.get_logs)
+
+            route = route_future.result()
+            connectivity = connectivity_future.result()
+            dns_servers = dns_servers_future.result()
+            system_doh = system_doh_future.result()
+            config_doh, dot_templates = protocols_future.result()
+            dns_ok, ipv6_preferred = dns_lookup_future.result()
+            proxy_on = proxy_on_future.result()
+            logs = logs_future.result()
+
+            resolver_future = None
+            if dns_servers:
+                resolver_future = pool.submit(
+                    lambda server: _first_ip(_dns_query_txt("o-o.myaddr.l.google.com", server)),
+                    dns_servers[0],
+                )
+            egress_future = None
+            if proxy_on:
+                proxy_url = f"http://127.0.0.1:{int(self._store.data.get('mixed_port', 7890))}"
+                egress_future = pool.submit(lambda url: _first_ip(_fetch_egress_ip(url)), proxy_url)
+            dns_resolver_ip = resolver_future.result() if resolver_future is not None else ""
+            proxy_egress_ip = egress_future.result() if egress_future is not None else ""
+
         doh_templates = system_doh + config_doh
-        dns_ok = True
-        ipv6_preferred = False
-        try:
-            addresses = socket.getaddrinfo("cp.cloudflare.com", 443, type=socket.SOCK_STREAM)
-            dns_ok = bool(addresses)
-            ipv6_preferred = bool(addresses) and addresses[0][0] == socket.AF_INET6
-        except OSError:
-            dns_ok = False
-        proxy_on = is_system_proxy_on(self._store)
         dns_leak_suspected = bool(proxy_on and dns_servers and not any(
             server.startswith(("127.", "::1")) for server in dns_servers
         ))
-        dns_resolver_ip = ""
-        if dns_servers:
-            dns_resolver_ip = _first_ip(_dns_query_txt("o-o.myaddr.l.google.com", dns_servers[0]))
-        proxy_url = f"http://127.0.0.1:{int(self._store.data.get('mixed_port', 7890))}" if proxy_on else None
-        proxy_egress_ip = _first_ip(_fetch_egress_ip(proxy_url)) if proxy_on else ""
         dns_leak_confirmed = bool(
             proxy_on and dns_resolver_ip and proxy_egress_ip and dns_resolver_ip != proxy_egress_ip
         )
         dns_encryption_conflict = bool((system_doh or config_doh) and dot_templates)
-        lines = self.get_logs().get("lines", [])
+        lines = logs.get("lines", [])
         issues = _group_network_issues(lines)
         if route and not connectivity:
             _merge_network_issue(issues, "ipv6", 1, "IPv6 已有路由，但實際連線失敗")
@@ -2622,9 +2793,39 @@ class Api:
         except Exception:
             return False
 
+    def _egress_cache_state(self) -> dict:
+        state = getattr(self, "_egress_cache", None)
+        if state is not None:
+            return state
+        with _API_CACHE_INIT_LOCK:
+            state = getattr(self, "_egress_cache", None)
+            if state is None:
+                state = {
+                    "lock": threading.Lock(),
+                    "data": None,
+                    "ts": 0.0,
+                    "key": None,
+                    "generation": 0,
+                }
+                setattr(self, "_egress_cache", state)
+        return state
+
+    def _invalidate_egress_cache(self) -> None:
+        state = getattr(self, "_egress_cache", None)
+        if state is None:
+            return
+        with state["lock"]:
+            state["data"] = None
+            state["ts"] = 0.0
+            state["key"] = None
+            state["generation"] += 1
+
     def _vpn_connected(self) -> bool:
         try:
-            listing = self.vpn_list()
+            state = getattr(self, "_vpn_cache", None)
+            listing = self._vpn_cache_fresh(state) if state is not None else None
+            if listing is None:
+                listing = self.vpn_list()
             return any(item.get("connected") for item in listing.get("connections") or [])
         except Exception:
             return False
@@ -2633,22 +2834,48 @@ class Api:
         """Report the outbound path users actually see right now."""
         port = int(self._store.data.get("mixed_port", 7890))
         proxy_on = self._any_proxy_on()
+        key = (port, bool(proxy_on), str(self._store.data.get("network_mode", "coexist")))
+        state = self._egress_cache_state()
+        with state["lock"]:
+            cached = state["data"]
+            if cached is not None and state["key"] == key and time.monotonic() - state["ts"] < EGRESS_CACHE_TTL:
+                return dict(cached)
+            generation = state["generation"]
         started = time.monotonic()
-        attempts = [(("proxy", f"http://127.0.0.1:{port}") if proxy_on else ("direct", None))]
+        trace = None
+        kind = "direct"
         if proxy_on:
-            attempts.append(("direct", None))
-        for kind, proxy_url in attempts:
-            trace = _fetch_trace(proxy_url, timeout=8)
-            if trace:
-                ip, loc = trace
-                via = "proxy" if kind == "proxy" else ("vpn" if self._vpn_connected() else "direct")
-                return {
-                    "ok": True,
-                    "ip": ip,
-                    "country": loc,
-                    "via": via,
-                    "latency_ms": int((time.monotonic() - started) * 1000),
-                }
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+            try:
+                proxy_future = pool.submit(_fetch_trace, f"http://127.0.0.1:{port}", timeout=4)
+                direct_future = pool.submit(_fetch_trace, None, timeout=4)
+                proxy_trace = proxy_future.result()
+                if proxy_trace:
+                    trace, kind = proxy_trace, "proxy"
+                else:
+                    direct_trace = direct_future.result()
+                    if direct_trace:
+                        trace, kind = direct_trace, "direct"
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+        else:
+            trace = _fetch_trace(None, timeout=4)
+        if trace:
+            ip, loc = trace
+            via = "proxy" if kind == "proxy" else ("vpn" if self._vpn_connected() else "direct")
+            result = {
+                "ok": True,
+                "ip": ip,
+                "country": loc,
+                "via": via,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+            }
+            with state["lock"]:
+                if state["generation"] == generation:
+                    state["data"] = dict(result)
+                    state["ts"] = time.monotonic()
+                    state["key"] = key
+            return result
         return {"ok": False, "error": "無法取得出口資訊", "via": "unknown"}
 
     def reconcile_network(self) -> dict:
@@ -2665,11 +2892,8 @@ class Api:
             needs_relogin = self._any_proxy_on()
             if needs_relogin:
                 error = "Windows 仍在保留系統代理設定，需要重新登入才會生效"
-        elif mode == "proxy" and not is_system_proxy_on(self._store):
-            result = self.set_system_proxy(True)
-            changed = True
-            if not result.get("ok"):
-                error = str(result.get("error") or "")
+        # Proxy mode is not forced on: a user who turned the proxy off by hand
+        # should not have it re-enabled behind their back on next launch.
         sys_proxy = self._any_proxy_on()
         return {
             "ok": not error,
@@ -2683,6 +2907,8 @@ class Api:
 
     def reset_network(self) -> dict:
         """Give the machine back a clean network: undo only what KumoRoute changed."""
+        self._invalidate_vpn_cache()
+        self._invalidate_egress_cache()
         warnings: list[str] = []
         disconnected: list[str] = []
         if platform.system().lower() == "windows":
@@ -2759,6 +2985,8 @@ class Api:
         except Exception:
             flushed = False
 
+        self._invalidate_vpn_cache()
+        self._invalidate_egress_cache()
         return {
             "ok": not warnings,
             "proxy": proxy_note,
@@ -2974,9 +3202,6 @@ def main() -> None:
     if proxy_recovery:
         app_log(f"stale proxy recovery: {proxy_recovery}")
 
-    ok, msg = core.start()
-    app_log(f"core start ok={ok} msg={msg}")
-
     ui = resource_dir() / "ui" / "index.html"
     if not ui.is_file():
         raise RuntimeError(f"找不到 UI 檔案：{ui}")
@@ -3050,6 +3275,15 @@ def main() -> None:
             do_quit()
 
         threading.Thread(target=auto, daemon=True).start()
+
+    def start_core_background():
+        try:
+            ok, msg = core.start()
+            app_log(f"core start ok={ok} msg={msg}")
+        except Exception as exc:
+            app_log(f"core start failed: {exc}")
+
+    threading.Thread(target=start_core_background, daemon=True).start()
 
     try:
         webview.start(
