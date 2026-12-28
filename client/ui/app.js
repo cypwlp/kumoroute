@@ -70,6 +70,7 @@ let pendingVpnProfile = null;
 let networkModeBusy = false;
 let lastHiddenLiveTick = 0;
 let lastHiddenStateSync = 0;
+let lastLiveNonViewTick = 0;
 let stateRefreshSeq = 0;
 let lastStateSignature = "";
 let liveBusy = false;
@@ -858,7 +859,7 @@ const demoCfg = {
   mixed_port: 7890,
   controller_port: 9090,
   core_version: "v1.19.33",
-  app_version: "0.8.13",
+  app_version: "0.8.14",
   data_dir: "C:\\Users\\…\\AppData\\Roaming\\KumoRoute",
   test_url: "https://cp.cloudflare.com/generate_204",
   profiles: [
@@ -1333,6 +1334,11 @@ async function tickLive() {
       }
     }
     if (!state) return;
+    if (!hidden && page !== "overview" && page !== "stats") {
+      const nowMs = Date.now();
+      if (nowMs - lastLiveNonViewTick < 3000) return;
+      lastLiveNonViewTick = nowMs;
+    }
     if (!state.running) {
       prevTotals = null;
       if (!hidden) {

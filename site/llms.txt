@@ -11,7 +11,7 @@ Key facts:
 - The download website counts aggregate visits, recent online sessions and download clicks using random browser-generated IDs (no cookies, no raw IP storage); Do Not Track / Global Privacy Control stops reporting. The desktop app does not report installs.
 - KumoRoute is a client only: it does not provide or sell proxy nodes or subscriptions.
 - Languages in the app: Traditional Chinese, Simplified Chinese, English.
-- Current version: 0.8.13.
+- Current version: 0.8.14.
 
 ## Download
 

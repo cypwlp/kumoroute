@@ -252,6 +252,7 @@
     "重新整理": "Refresh",
     "新增 VPN": "Add VPN",
     "KumoRoute 使用 Windows 認證管理員加密保存 VPN 憑證；首次連線需輸入一次。VPN 與系統代理同時開啟時可能發生路由衝突。": "KumoRoute stores VPN credentials encrypted in Windows Credential Manager. Sign in once for the first connection. VPN and System proxy can conflict when enabled together.",
+    "KumoRoute 使用 Windows 認證管理員加密保存 VPN 憑證；首次連線需輸入一次。VPN 意外斷線時會自動嘗試重新連線，並在連續失敗後恢復系統代理。": "KumoRoute stores VPN credentials encrypted in Windows Credential Manager. Sign in once for the first connection. If the VPN drops unexpectedly, KumoRoute reconnects automatically and restores System proxy after repeated failures.",
     "VPN 與系統代理同時開啟，路由可能衝突。建議只保留其中一種接管方式。": "VPN and System proxy are both enabled; routes may conflict. Keep only one traffic takeover method active.",
     "Windows VPN 無法使用。": "Windows VPN is unavailable.",
     "此功能僅支援 Windows 內建 VPN。": "This feature supports Windows built-in VPN only.",

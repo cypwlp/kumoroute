@@ -80,6 +80,7 @@ pub struct AppState {
     pub core: Core,
     pub proxy_recovery: Option<ProxyRecovery>,
     pub update_download: UpdateDownloadState,
+    pub vpn_watchdog: VpnWatchdogState,
 }
 
 pub type Shared = Mutex<AppState>;
@@ -471,6 +472,228 @@ fn restore_vpn_proxy(s: &mut AppState) -> bool {
     s.store.data.vpn_proxy_pending = false;
     let _ = s.store.save();
     true
+}
+
+#[derive(Clone)]
+struct VpnSession {
+    name: String,
+    username: String,
+    password: String,
+}
+
+#[derive(Default)]
+pub struct VpnWatchdogState {
+    session: Option<VpnSession>,
+    failures: u32,
+    next_attempt: Option<Instant>,
+    last_keepalive: Option<Instant>,
+    last_connected: bool,
+    keepalive_failed: bool,
+}
+
+const VPN_WATCHDOG_KEEPALIVE: Duration = Duration::from_secs(25);
+
+fn vpn_reconnect_delay(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => Duration::from_secs(3),
+        2 => Duration::from_secs(8),
+        3 => Duration::from_secs(15),
+        4 => Duration::from_secs(30),
+        _ => Duration::from_secs(60),
+    }
+}
+
+fn remember_vpn_session(s: &mut AppState, name: &str, username: &str, password: &str) {
+    s.vpn_watchdog = VpnWatchdogState {
+        session: Some(VpnSession {
+            name: name.trim().to_string(),
+            username: username.to_string(),
+            password: password.to_string(),
+        }),
+        failures: 0,
+        next_attempt: None,
+        last_keepalive: Some(Instant::now()),
+        last_connected: true,
+        keepalive_failed: false,
+    };
+}
+
+fn clear_vpn_session(s: &mut AppState) {
+    s.vpn_watchdog = VpnWatchdogState::default();
+}
+
+fn clear_vpn_session_for(s: &mut AppState, name: &str) {
+    let matches = s
+        .vpn_watchdog
+        .session
+        .as_ref()
+        .map(|session| session.name.eq_ignore_ascii_case(name.trim()))
+        .unwrap_or(false);
+    if matches {
+        clear_vpn_session(s);
+    }
+}
+
+/// Background watchdog for Windows VPN connections dialed by KumoRoute.
+///
+/// Windows RAS reports reason 829 when the peer or an intermediate NAT drops a
+/// PPTP/L2TP tunnel. That is an external drop, not a user disconnect, so keep
+/// the session intent, re-dial with backoff, send a tiny keepalive probe while
+/// connected, and restore the paused system proxy if reconnection keeps failing.
+pub fn vpn_watchdog_tick(shared: &Shared) {
+    if std::env::consts::OS != "windows" {
+        return;
+    }
+    let mut notices: Vec<String> = Vec::new();
+    let (session, active, should_keepalive) = {
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = s.vpn_watchdog.session.clone() else {
+            return;
+        };
+        let active = proxy::is_ras_connection_active(&session.name);
+        let mut should_keepalive = false;
+        if active {
+            if !s.vpn_watchdog.last_connected {
+                notices.push(format!("vpn watchdog: {} is connected again", session.name));
+            }
+            s.vpn_watchdog.failures = 0;
+            s.vpn_watchdog.next_attempt = None;
+            s.vpn_watchdog.last_connected = true;
+            let due = s
+                .vpn_watchdog
+                .last_keepalive
+                .map(|at| at.elapsed() >= VPN_WATCHDOG_KEEPALIVE)
+                .unwrap_or(true);
+            if due {
+                s.vpn_watchdog.last_keepalive = Some(Instant::now());
+                should_keepalive = true;
+            }
+        } else {
+            if s.vpn_watchdog.last_connected {
+                notices.push(format!("vpn watchdog: {} dropped unexpectedly; auto-reconnect armed", session.name));
+            }
+            s.vpn_watchdog.last_connected = false;
+            s.vpn_watchdog.keepalive_failed = false;
+        }
+        (session, active, should_keepalive)
+    };
+
+    if !active {
+        let due = {
+            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(current) = s.vpn_watchdog.session.as_ref() else {
+                for line in notices { crate::state::app_log(&line); }
+                return;
+            };
+            if !current.name.eq_ignore_ascii_case(&session.name) {
+                for line in notices { crate::state::app_log(&line); }
+                return;
+            }
+            s.vpn_watchdog
+                .next_attempt
+                .map(|at| Instant::now() >= at)
+                .unwrap_or(true)
+        };
+        if !due {
+            for line in notices { crate::state::app_log(&line); }
+            return;
+        }
+        let op_lock = vpn_op_lock();
+        let _op_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let still_wanted = {
+            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let wanted = s
+                .vpn_watchdog
+                .session
+                .as_ref()
+                .map(|current| current.name.eq_ignore_ascii_case(&session.name))
+                .unwrap_or(false);
+            wanted && !proxy::is_ras_connection_active(&session.name)
+        };
+        if !still_wanted {
+            for line in notices { crate::state::app_log(&line); }
+            return;
+        }
+        let result = vpn_ras_dial(&session.name, &session.username, &session.password);
+        invalidate_vpn_cache();
+        invalidate_egress_cache();
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let still_wanted = s
+            .vpn_watchdog
+            .session
+            .as_ref()
+            .map(|current| current.name.eq_ignore_ascii_case(&session.name))
+            .unwrap_or(false);
+        if !still_wanted {
+            drop(s);
+            if result.is_ok() {
+                let _ = vpn_ras_disconnect(&session.name);
+            }
+            for line in notices { crate::state::app_log(&line); }
+            return;
+        }
+        match result {
+            Ok(()) => {
+                s.vpn_watchdog.failures = 0;
+                s.vpn_watchdog.next_attempt = None;
+                s.vpn_watchdog.last_connected = true;
+                s.vpn_watchdog.last_keepalive = Some(Instant::now());
+                if s.store.data.vpn_disable_system_proxy && proxy::is_on(&s.store) {
+                    if let Err(e) = prepare_vpn_proxy(&mut s) {
+                        notices.push(format!("vpn watchdog: reconnected but disabling system proxy failed: {e}"));
+                    }
+                }
+                notices.push(format!("vpn watchdog: automatically reconnected {}", session.name));
+            }
+            Err((code, message)) => {
+                let failures = s.vpn_watchdog.failures.saturating_add(1);
+                s.vpn_watchdog.failures = failures;
+                let delay = vpn_reconnect_delay(failures);
+                s.vpn_watchdog.next_attempt = Some(Instant::now() + delay);
+                notices.push(format!(
+                    "vpn watchdog: reconnect {} failed (attempt {}, code {}): {}",
+                    session.name, failures, code, message
+                ));
+                if code == 645 || code == 691 {
+                    s.vpn_watchdog.session = None;
+                    restore_vpn_proxy(&mut s);
+                    notices.push("vpn watchdog: credentials rejected; auto-reconnect stopped".into());
+                } else if failures >= 2 {
+                    restore_vpn_proxy(&mut s);
+                }
+            }
+        }
+        drop(s);
+        for line in notices {
+            crate::state::app_log(&line);
+        }
+        return;
+    }
+
+    if should_keepalive {
+        let ok = probe_http(None, 4).get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let still = s
+            .vpn_watchdog
+            .session
+            .as_ref()
+            .map(|current| current.name.eq_ignore_ascii_case(&session.name))
+            .unwrap_or(false);
+        if still {
+            if ok {
+                if s.vpn_watchdog.keepalive_failed {
+                    s.vpn_watchdog.keepalive_failed = false;
+                    notices.push("vpn watchdog: keepalive probe recovered".into());
+                }
+            } else if !s.vpn_watchdog.keepalive_failed {
+                s.vpn_watchdog.keepalive_failed = true;
+                notices.push("vpn watchdog: keepalive probe failed; waiting for RAS state".into());
+            }
+        }
+    }
+    for line in notices {
+        crate::state::app_log(&line);
+    }
 }
 
 fn test_ipv6_connectivity() -> bool {
@@ -991,6 +1214,7 @@ fn do_reload(s: &mut AppState) -> Result<(), String> {
 
 pub fn cleanup(state: &Shared) {
     let mut s = state.lock().unwrap();
+    clear_vpn_session(&mut s);
     let port = s.store.data.controller_port;
     if proxy::is_on(&s.store) || s.store.data.original_proxy.is_some() {
         let _ = proxy::set_system_proxy(&mut s.store, false, core::is_up(port));
@@ -2758,6 +2982,10 @@ pub fn vpn_connect(state: State<'_, Shared>, name: String) -> Value {
             } else {
                 "VPN 已建立，但目前無法完成網路驗證；連線前的網路也不可用，因此未自動斷線。"
             };
+            {
+                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                remember_vpn_session(&mut s, profile_name, &credential.username, &credential.password);
+            }
             json!({
                 "ok": true,
                 "connected": true,
@@ -2859,6 +3087,10 @@ pub fn vpn_connect_with_credentials(
                 let validation_warning = "VPN 已建立，但目前無法完成網路驗證；連線前的網路也不可用，因此未自動斷線。";
                 warning = format!("{warning} {validation_warning}").trim().to_string();
             }
+            {
+                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                remember_vpn_session(&mut s, profile_name, &username, &password);
+            }
             json!({
                 "ok": true,
                 "connected": true,
@@ -2890,6 +3122,10 @@ pub fn vpn_connect_with_credentials(
 pub fn vpn_disconnect(state: State<'_, Shared>, name: String) -> Value {
     if std::env::consts::OS != "windows" {
         return err("Windows VPN 僅支援 Windows");
+    }
+    {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        clear_vpn_session_for(&mut s, &name);
     }
     let op_lock = vpn_op_lock();
     let _vpn_op = op_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2981,13 +3217,17 @@ pub fn vpn_edit(name: String, server: String, tunnel_type: String) -> Value {
 }
 
 #[tauri::command(async)]
-pub fn vpn_delete(name: String) -> Value {
+pub fn vpn_delete(state: State<'_, Shared>, name: String) -> Value {
     if std::env::consts::OS != "windows" {
         return err("Windows VPN 僅支援 Windows");
     }
     let name = name.trim().to_string();
     if name.is_empty() {
         return err("找不到該 VPN 連線");
+    }
+    {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        clear_vpn_session_for(&mut s, &name);
     }
     let script = format!("Remove-VpnConnection -Name {} -Force", ps_quote(&name));
     let result = vpn_profile_command(&script);
@@ -3015,6 +3255,10 @@ pub fn vpn_set_restore_proxy(state: State<'_, Shared>, enabled: bool) -> Value {
 pub fn set_network_mode(state: State<'_, Shared>, mode: String) -> Value {
     if !["proxy", "vpn", "coexist"].contains(&mode.as_str()) {
         return err("無效的網路接管模式");
+    }
+    if mode == "proxy" {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        clear_vpn_session(&mut s);
     }
     let op_lock = vpn_op_lock();
     let _vpn_op = op_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3303,6 +3547,10 @@ fn reset_settings_defaults(data: &mut crate::state::Settings) {
 /// left alone.
 #[tauri::command(async)]
 pub fn reset_network(state: State<'_, Shared>) -> Value {
+    {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        clear_vpn_session(&mut s);
+    }
     let (vpn_done, mut warnings) = disconnect_all_vpns();
 
     let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3373,9 +3621,13 @@ pub fn reset_network(state: State<'_, Shared>) -> Value {
 }
 
 #[tauri::command(async)]
-pub fn vpn_forget_credentials(name: String) -> Value {
+pub fn vpn_forget_credentials(state: State<'_, Shared>, name: String) -> Value {
     if std::env::consts::OS != "windows" {
         return err("Windows VPN 僅支援 Windows");
+    }
+    {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        clear_vpn_session_for(&mut s, &name);
     }
     vpn_credential_delete(name.trim());
     invalidate_vpn_cache();
@@ -3663,6 +3915,16 @@ mod network_diagnostics_tests {
     }
 
     #[test]
+    fn vpn_watchdog_backoff_grows_and_is_capped() {
+        assert_eq!(vpn_reconnect_delay(0), Duration::from_secs(3));
+        assert_eq!(vpn_reconnect_delay(1), Duration::from_secs(3));
+        assert_eq!(vpn_reconnect_delay(2), Duration::from_secs(8));
+        assert_eq!(vpn_reconnect_delay(3), Duration::from_secs(15));
+        assert_eq!(vpn_reconnect_delay(4), Duration::from_secs(30));
+        assert_eq!(vpn_reconnect_delay(10), Duration::from_secs(60));
+    }
+
+    #[test]
     fn backup_restore_validates_and_applies_profiles() {
         let root = std::env::temp_dir().join(format!("kumoroute-backup-test-{}", uuid::Uuid::new_v4().simple()));
         let profiles_root = root.join("profiles");
@@ -3686,6 +3948,7 @@ mod network_diagnostics_tests {
             core: Core::new(),
             proxy_recovery: None,
             update_download: UpdateDownloadState::default(),
+            vpn_watchdog: VpnWatchdogState::default(),
         };
         let payload = json!({
             "schema": 1,
@@ -3755,11 +4018,11 @@ mod update_tests {
     fn release() -> Value {
         json!({
             "assets": [
-                {"name": "KumoRoute-win-x64-setup.exe", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/KumoRoute-win-x64-setup.exe", "size": 23000000},
-                {"name": "KumoRoute-win-x64.zip", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/KumoRoute-win-x64.zip", "size": 30000000},
-                {"name": "KumoRoute-macos-universal.dmg", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/KumoRoute-macos-universal.dmg", "size": 54000000},
-                {"name": "KumoRoute-linux-x86_64.AppImage", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/KumoRoute-linux-x86_64.AppImage", "size": 108000000},
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/SHA256SUMS.txt", "size": 600}
+                {"name": "KumoRoute-win-x64-setup.exe", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.14/KumoRoute-win-x64-setup.exe", "size": 23000000},
+                {"name": "KumoRoute-win-x64.zip", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.14/KumoRoute-win-x64.zip", "size": 30000000},
+                {"name": "KumoRoute-macos-universal.dmg", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.14/KumoRoute-macos-universal.dmg", "size": 54000000},
+                {"name": "KumoRoute-linux-x86_64.AppImage", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.14/KumoRoute-linux-x86_64.AppImage", "size": 108000000},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/cypwlp/kumoroute/releases/download/v0.8.14/SHA256SUMS.txt", "size": 600}
             ]
         })
     }
@@ -3796,7 +4059,7 @@ mod update_tests {
         let digest = "a".repeat(64);
         let sums = format!("{digest}  KumoRoute-win-x64-setup.exe\n");
         assert_eq!(parse_sha256sums(&sums, "KumoRoute-win-x64-setup.exe"), Some(digest));
-        assert!(safe_update_url("https://github.com/cypwlp/kumoroute/releases/download/v0.8.13/file.exe"));
+        assert!(safe_update_url("https://github.com/cypwlp/kumoroute/releases/download/v0.8.14/file.exe"));
         assert!(safe_update_url("http://129.204.149.106/downloads/KumoRoute-win-x64-setup.exe"));
         assert!(!safe_update_url("https://evil.example/file.exe"));
         assert!(!safe_update_url("http://github.com/file.exe"));

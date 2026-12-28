@@ -91,6 +91,12 @@ mod imp {
         !active_ras_names().is_empty()
     }
 
+    /// True when the named RAS/VPN profile is currently dialed in.
+    pub fn is_ras_connection_active(name: &str) -> bool {
+        let wanted = name.trim();
+        !wanted.is_empty() && active_ras_names().iter().any(|item| item.eq_ignore_ascii_case(wanted))
+    }
+
     /// WinINET stores proxy settings per *connection*: the LAN entry plus one for
     /// every active RAS/VPN dial-up. Browsers follow whichever connection they
     /// route over, so looking at the LAN entry (or the registry values) alone
@@ -504,6 +510,17 @@ pub use imp::{apply, get_system_proxy};
 #[cfg(windows)]
 pub fn has_active_ras_connection() -> bool {
     imp::has_active_ras_connection()
+}
+
+/// True when the named RAS/VPN profile is currently dialed in.
+#[cfg(windows)]
+pub fn is_ras_connection_active(name: &str) -> bool {
+    imp::is_ras_connection_active(name)
+}
+
+#[cfg(not(windows))]
+pub fn is_ras_connection_active(_name: &str) -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

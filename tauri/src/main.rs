@@ -80,6 +80,7 @@ fn main() {
         core: core::Core::new(),
         proxy_recovery: None,
         update_download: commands::UpdateDownloadState::default(),
+        vpn_watchdog: commands::VpnWatchdogState::default(),
     };
 
     tauri::Builder::default()
@@ -242,6 +243,17 @@ fn main() {
                         _ => std::time::Duration::from_secs(120),
                     };
                 }
+            });
+
+            // Watch KumoRoute-dialed Windows VPNs for unexpected RAS drops (for
+            // example reason 829 from a peer/NAT timeout) and re-dial automatically.
+            // The tick only locks the shared state briefly and skips work when no
+            // VPN session was started by KumoRoute.
+            let vpn_handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let shared = vpn_handle.state::<commands::Shared>();
+                commands::vpn_watchdog_tick(&shared);
             });
             Ok(())
         })
