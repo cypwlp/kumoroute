@@ -35,7 +35,12 @@ jobs:
           cargo install cargo-cyclonedx --version 0.5.10 --locked
 
       - name: Audit Rust dependencies
-        run: cargo audit --file tauri/Cargo.lock
+        run: |
+          # zbus 4.x/5.x (transitive via rfd/ashpd and tauri-plugin-single-instance on
+          # Linux only) are affected by a D-Bus unknown-header DoS; the fix needs
+          # zbus >= 6.9, which those stable releases do not accept yet. Windows
+          # builds never compile zbus. Drop this ignore once upstream updates.
+          cargo audit --file tauri/Cargo.lock --ignore RUSTSEC-2026-0724
 
       - name: Generate CycloneDX SBOM
         working-directory: tauri
